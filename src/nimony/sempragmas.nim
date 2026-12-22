@@ -51,9 +51,16 @@ proc semLocalType(c: var SemContext; dest: var TokenBuf; n: var Cursor; context 
 
 proc symbolIsCustomPragmaTemplate(s: SymId): bool =
   let loaded = tryLoadSym(s)
-  result = loaded.status == LacksNothing and
-           loaded.decl.symKind == TemplateY and
-           hasPragma(asRoutine(loaded.decl).pragmas, PragmaP)
+  if loaded.status == LacksNothing and loaded.decl.symKind == TemplateY:
+    let pragmas = asRoutine(loaded.decl).pragmas
+    if pragmas.substructureKind == PragmasU:
+      var p = pragmas.sub
+      while p.hasMore:
+        # An attachment can precede the marker, or annotate an ordinary template.
+        if p.pragmaKind == PragmaP and preservedPragmaSym(p) == NoSymId:
+          return true
+        skip p
+  result = false
 
 proc customPragmaSym*(c: SemContext; name: StrId): SymId =
   ## The symbol of the `template name {.pragma.}` custom pragma in scope, or
