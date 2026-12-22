@@ -96,17 +96,6 @@ proc resolveCustomPragma(c: SemContext; n: Cursor): SymId =
     let name = getIdent(n)
     result = if name != StrId(0): c.customPragmaSym(name) else: NoSymId
 
-proc isPreservedCustomPragma(n: Cursor): bool =
-  ## True when `n` is a previously-preserved custom-pragma attachment
-  ## `(pragma <sym>)` (the `pragma` tag with a symbol child), as opposed to the
-  ## bare `(pragma)` marker on a custom-pragma template declaration.
-  if n.isTagLit and n.pragmaKind == PragmaP:
-    var probe = n
-    probe = sub(probe) # bound the peek; `probe` is a copy
-    result = probe.hasMore and probe.isSymbol
-  else:
-    result = false
-
 proc semProposition*(c: var SemContext; dest: var TokenBuf; n: var Cursor; kind: PragmaKind) =
   let prevPhase = c.phase
   if prevPhase != SemcheckBodies:
@@ -620,18 +609,10 @@ proc semPragma*(c: var SemContext; dest: var TokenBuf; n: var Cursor; crucial: v
     else:
       buildErr c, dest, n.info, "`callConv` pragma takes a calling convention identifier"
   of EmitP, BuildP, BundleP, CompileP, LinkP, StringP, AssumeP, AssertP, InvariantP, PragmaP, PushP, PopP, PassLP, PassCP:
-    if pk == PragmaP and kind == TemplateY and crucial.sym != SymId(0) and
-        not isPreservedCustomPragma(n):
-      # `template X(args) {.pragma.}` declares `X` as a custom pragma. The
-      # `isPreservedCustomPragma` guard keeps a custom pragma *attached to* a
-      # template out of this branch: re-sem sees the attachment as `(pragma
-      # <sym>)`, which is shaped like a declaration marker with an argument,
-      # and this branch would reject it as "`pragma` takes no arguments". Only
-      # the bare `(pragma)` marker declares one.
-      # body is not expanded at attachment sites — the annotation is
-      # recorded as a known custom-pragma name that will be silently
-      # accepted (and dropped) wherever it is later attached. Mirrors Nim's
-      # `sfCustomPragma`.
+    let isAttachment = preservedPragmaSym(n) != NoSymId
+    if pk == PragmaP and kind == TemplateY and crucial.sym != NoSymId and not isAttachment:
+      # Only the bare `(pragma)` declares a custom pragma. An attachment on a
+      # template must survive rechecking without triggering the arity error.
       let info = n.info
       toPragmaArgs()
       if hasParRi and n.hasMore:
@@ -643,7 +624,7 @@ proc semPragma*(c: var SemContext; dest: var TokenBuf; n: var Cursor; crucial: v
         c.customPragmaTemplates.incl pool.strings.getOrIncl(basename)
         dest.addParLe(PragmaP, info)
         dest.addParRi()
-    elif pk == PragmaP and isPreservedCustomPragma(n):
+    elif isAttachment:
       # An already-preserved custom-pragma attachment `(pragma <sym>)`, seen
       # again when a decl's pragmas are re-sem'd across phases / instantiation.
       # Re-emit it so it stays introspectable and idempotent. Consume only the

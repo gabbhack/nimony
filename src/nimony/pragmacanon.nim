@@ -7,6 +7,16 @@ type
     pragmas: set[NimonyPragma]
     callconv: CallConv = NoCallConv
     idents: HashSet[StrId]  # idents of user pragmas and macro pragmas
+    custom: HashSet[SymId]  # resolved custom pragma templates
+
+proc preservedPragmaSym*(n: Cursor): SymId =
+  ## An attachment `(pragma <sym> ...)` names its template, unlike the bare
+  ## `(pragma)` marker that declares a custom pragma.
+  if n.isTagLit and n.pragmaKind == PragmaP:
+    let arg = n.sub
+    if arg.isSymbol:
+      return arg.symId
+  result = NoSymId
 
 proc isChecked*(c: var CheckedPragmas; n: Cursor; kind: SymKind): bool =
   ## Prevents duplicated pragmas by returning true when `CheckedPragmas` get the pragma that is given previously.
@@ -31,6 +41,8 @@ proc isChecked*(c: var CheckedPragmas; n: Cursor; kind: SymKind): bool =
             let cc = callConvKind(n3)
             if cc != NoCallConv:
               c.callconv = cc
+      elif pk == PragmaP and (let sym = preservedPragmaSym(n2); sym != NoSymId):
+        result = c.custom.containsOrIncl(sym)
       else:
         result = pk in c.pragmas
         if not result:
