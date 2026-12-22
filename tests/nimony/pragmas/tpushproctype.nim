@@ -43,3 +43,17 @@ type Raising = proc()
 proc canRaise() {.raises.} = discard
 let callback: Raising = canRaise
 discard callback
+
+# A pushed convention must not change a parameter's generic type key.
+type Box[T] = object
+  value: T
+{.push Call_Conv: cdecl.}
+type Inside = proc(x: int)
+{.pop.}
+{.pragma: asC, Call_Conv: cdecl.}
+{.push asC.}
+type ViaAlias = proc(x: int)
+{.pop.}
+type Outside = proc(x: int)
+proc sameBox(x: Box[Inside]): Box[Outside] = x
+proc sameAliasBox(x: Box[ViaAlias]): Box[Outside] = x

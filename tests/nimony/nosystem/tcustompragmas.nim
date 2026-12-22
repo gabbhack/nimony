@@ -58,6 +58,7 @@ type
 proc explicitConvention*() {.Call_Conv: cdecl, noconv.} = discard
 proc calledConvention*() {.Call_Conv(cdecl), noconv.} = discard
 {.push Call_Conv: cdecl.}
-proc pushedConvention*() = discard
+type PushedCallback* = proc(x: int)
+proc pushedConvention*(x: int) = discard
 proc withConvention*() {.noconv.} = discard
 {.pop.}

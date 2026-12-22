@@ -1,5 +1,5 @@
 (.nif27)
-(.indexat 3239             )
+(.indexat 3440             )
 (stmts@,2,tests/nimony/nosystem/tcustompragmas.nim
  (type@5 :int.0.
   (i 64).
@@ -146,19 +146,29 @@
    (cdecl@C)).
   (stmts@u
    (discard .)))
- (proc@,x :pushedConvention.0.@5 x . .
-  (params@M).
+ (type@L,x :PushedCallback.0.~G x . .
+  (proctype@6
+   (notnil)
+   (params
+    (param@1 :x.1 . .
+     (i@3 64).)).
+   (pragmas
+    (nimcall))))
+ (proc@,y :pushedConvention.0.@5 x . .
+  (params@M
+   (param@1 :x.2 . .
+    (i@3 64).)).
   (pragmas
-   (cdecl@I,~1)).
-  (stmts@R
+   (cdecl@I,~2)).
+  (stmts@X
    (discard .)))
- (proc@,y :withConvention.0.@5 x . .
+ (proc@,z :withConvention.0.@5 x . .
   (params@K).
   (pragmas@N
    (noconv@2)).
   (stmts@a
    (discard .)))
- (comment@Q,7 int.0. int.0.@,3 untyped.0.~7,O int.0.@E,b int.0.~1,c int.0.~1,d int.0.@1,e int.0.@1,f))(.index@,2,tests/nimony/nosystem/tcustompragmas.nim
+ (comment@Q,7 int.0. int.0.@,3 untyped.0.~7,O int.0.@E,b int.0.~1,c int.0.~1,d int.0.@1,e int.0.@1,f int.0.@5,q int.0.@,r))(.index@,2,tests/nimony/nosystem/tcustompragmas.nim
  (x int.0. 88)
  (h first.0. 62)
  (h second.0. 78)
@@ -181,5 +191,6 @@
  (x ExplicitPacked.0. 79)
  (x explicitConvention.0. 80)
  (x calledConvention.0. 111)
- (x pushedConvention.0. 109)
- (x withConvention.0. 110))
+ (x PushedCallback.0. 109)
+ (x pushedConvention.0. 144)
+ (x withConvention.0. 146))

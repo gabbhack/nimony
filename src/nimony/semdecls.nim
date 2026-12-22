@@ -1985,8 +1985,8 @@ proc findMacroInvocs(c: SemContext; n: Cursor; kind: SymKind): seq[Cursor] =
           # Check the callee, not the `call` wrapper, for builtin spellings
           # such as `importc("x")` and (under ignoreStyle) `Call_Conv(cdecl)`.
           let head = if n.exprKind == CallX: n.sub else: n
-          if pragmaKind(head) == NoPragma and callConvKind(head) == NoCallConv and
-              c.styledPragmaKind(head) == NoPragma:
+          if builtinPragmaKind(head, IgnoreStyleFeature in c.features) == NoPragma and
+              callConvKind(head) == NoCallConv:
             let name = getIdent(head)
             if name != StrId(0) and not isCustomPragmaTemplate(c, name) and
                 not (name in c.userPragmas and not n.isTagLit):
