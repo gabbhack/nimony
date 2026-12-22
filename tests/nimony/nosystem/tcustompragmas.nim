@@ -13,8 +13,8 @@ type
 
   C* {.first, packed, first, second, packed.} = object
 
-# An attachment must not hide the bare pragma declaration marker.
-template meta*() {.first, pragma.}
+template meta*() {.first, pragma.} # An attachment must not hide the marker.
+type Marked* {.meta.} = object
 
 # The duplicate is introduced by expanding an alias, not by repeating a name.
 {.pragma: both, first, second.}
@@ -39,7 +39,26 @@ type
   Defaulted* = object
 {.pop.}
 
-# A builtin recognized by spelling still deduplicates on a single-pass field.
+# On single-pass fields the spelling and alias order must not matter.
 {.feature: "ignoreStyle".}
+{.pragma: myCursor, cursor.}
 type Styled* = object
-  x* {.first, Cursor, second, Cursor.}: int
+  x* {.first, cursor, second, Cursor.}: int
+  y* {.Cursor, CURSOR.}: int
+  z* {.Cursor, cursor.}: int
+  a* {.cursor, myCursor.}: int
+  b* {.myCursor, cursor.}: int
+
+{.push Packed.}
+type
+  PushedPacked* = object
+  ExplicitPacked* {.packed.} = object
+{.pop.}
+
+proc explicitConvention*() {.Call_Conv: cdecl, noconv.} = discard
+proc calledConvention*() {.Call_Conv(cdecl), noconv.} = discard
+{.push Call_Conv: cdecl.}
+type PushedCallback* = proc(x: int)
+proc pushedConvention*(x: int) = discard
+proc withConvention*() {.noconv.} = discard
+{.pop.}
