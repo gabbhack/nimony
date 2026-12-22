@@ -51,9 +51,16 @@ proc semLocalType(c: var SemContext; dest: var TokenBuf; n: var Cursor; context 
 
 proc symbolIsCustomPragmaTemplate(s: SymId): bool =
   let loaded = tryLoadSym(s)
-  result = loaded.status == LacksNothing and
-           loaded.decl.symKind == TemplateY and
-           hasPragma(asRoutine(loaded.decl).pragmas, PragmaP)
+  if loaded.status == LacksNothing and loaded.decl.symKind == TemplateY:
+    let pragmas = asRoutine(loaded.decl).pragmas
+    if pragmas.substructureKind == PragmasU:
+      var p = pragmas.sub
+      while p.hasMore:
+        # An attachment can precede the marker, or annotate an ordinary template.
+        if p.pragmaKind == PragmaP and preservedPragmaSym(p) == NoSymId:
+          return true
+        skip p
+  result = false
 
 proc customPragmaSym*(c: SemContext; name: StrId): SymId =
   ## The symbol of the `template name {.pragma.}` custom pragma in scope, or
@@ -147,6 +154,14 @@ const
   UsedCheckedKinds = {LetY, VarY, ConstY, CursorY}
     ## the declarations that carry a `(used)` pragma past sem
 
+proc styledPragmaKind*(c: SemContext; head: Cursor): NimonyPragma =
+  ## Fallback for an unrecognized builtin name, including in `push` and
+  ## when distinguishing a pragma in call syntax from a macro invocation.
+  if head.isIdent and IgnoreStyleFeature in c.features:
+    result = pragmaKindByStyle(head.strId)
+  else:
+    result = NoPragma
+
 proc semPragma*(c: var SemContext; dest: var TokenBuf; n: var Cursor; crucial: var CrucialPragma;
                 kind: SymKind; checked: var CheckedPragmas) =
   let pragmaStart = n
@@ -166,13 +181,9 @@ proc semPragma*(c: var SemContext; dest: var TokenBuf; n: var Cursor; crucial: v
     else:
       inc n
   var pk = pragmaKind(n)
-  if pk == NoPragma and n.isIdent and IgnoreStyleFeature in c.features:
-    # Under `.feature: "ignoreStyle".` accept builtin pragma names spelled in
-    # any case / underscore variant (Nim's `cmpIgnoreStyle` rule). The
-    # downstream case branches still emit the canonical form into `dest`, so
-    # the lowering pipeline never sees the user-written spelling.
-    pk = pragmaKindByStyle(n.strId)
-    if pk != NoPragma and checked.isPragmaChecked(pk, n, kind):
+  if pk == NoPragma:
+    pk = c.styledPragmaKind(n)
+    if pk != NoPragma and checked.isPragmaChecked(pk, n, kind, hasParRi):
       skipPragma()
       return
   case pk
@@ -610,6 +621,7 @@ proc semPragma*(c: var SemContext; dest: var TokenBuf; n: var Cursor; crucial: v
       crucial.raisesType = c.typeToCursor(dest, typeStart)
       dest.addParRi()
   of CallConvP:
+    let info = n.info
     toPragmaArgs()
     if hasParRi and n.hasMore and n.isIdent:
       let cc = callConvKind(n)
@@ -621,7 +633,7 @@ proc semPragma*(c: var SemContext; dest: var TokenBuf; n: var Cursor; crucial: v
         buildErr c, dest, n.info, "unknown calling convention"
         inc n
     else:
-      buildErr c, dest, n.info, "`callConv` pragma takes a calling convention identifier"
+      buildErr c, dest, info, "`callConv` pragma takes a calling convention identifier"
   of EmitP, BuildP, BundleP, CompileP, LinkP, StringP, AssumeP, AssertP, InvariantP, PragmaP, PushP, PopP, PassLP, PassCP:
     let isAttachment = preservedPragmaSym(n) != NoSymId
     if pk == PragmaP and kind == TemplateY and crucial.sym != NoSymId and not isAttachment:
@@ -704,10 +716,11 @@ proc semPragma*(c: var SemContext; dest: var TokenBuf; n: var Cursor; crucial: v
       while n.hasMore: skip n
     n = start; skip n
 
-proc pushedPragmaKind(n: Cursor): NimonyPragma =
-  var n = n
-  if n.substructureKind == KvU or n.exprKind == CallX: inc n
-  result = pragmaKind(n)
+proc pushedPragmaKind(c: SemContext; n: Cursor): NimonyPragma =
+  let head = if n.substructureKind == KvU or n.exprKind == CallX: n.sub else: n
+  result = pragmaKind(head)
+  if result == NoPragma:
+    result = c.styledPragmaKind(head)
 
 proc semPragmas*(c: var SemContext; dest: var TokenBuf; n: var Cursor; crucial: var CrucialPragma; kind: SymKind;
                  forProcType = false) =
@@ -758,7 +771,7 @@ proc semPragmas*(c: var SemContext; dest: var TokenBuf; n: var Cursor; crucial: 
     for i in 0 ..< c.pragmaStack.len:
       var n2 = beginRead(c.pragmaStack[i])
       while n2.hasMore:
-        let pk = pushedPragmaKind(n2)
+        let pk = c.pushedPragmaKind(n2)
         # Of a proc type's pragmas only `raises`, `closure` and `passive` are
         # part of the type; a pushed calling convention is for the routines
         # of the section, never for a proc type (as in Nim 2).

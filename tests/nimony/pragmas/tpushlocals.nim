@@ -18,3 +18,11 @@ template absPlus(a: cint): cint =
 
 var gxC {.importc: "gx", nodecl.}: cint
 echo f(), " ", absPlus(-2), " ", gxC
+
+# Style-insensitive spellings must pass through the same local-variable filter.
+{.feature: "ignoreStyle".}
+{.push Import_C: "foo".}
+proc withLocal() =
+  var x = 1
+  discard x
+{.pop.}

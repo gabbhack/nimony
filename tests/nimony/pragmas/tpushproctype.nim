@@ -34,3 +34,12 @@ type Plain = proc (x: int32): int32
 func thrice(x: int32): int32 = x * 3'i32
 let p: Plain = thrice
 echo p(3'i32)
+
+# A pushed raises belongs on the proc type even with noncanonical spelling.
+{.feature: "ignoreStyle".}
+{.push Raises.}
+type Raising = proc()
+{.pop.}
+proc canRaise() {.raises.} = discard
+let callback: Raising = canRaise
+discard callback

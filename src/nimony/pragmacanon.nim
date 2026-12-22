@@ -18,29 +18,30 @@ proc preservedPragmaSym*(n: Cursor): SymId =
       return arg.symId
   result = NoSymId
 
-proc isCustomChecked*(c: var CheckedPragmas; sym: SymId): bool =
-  result = c.custom.containsOrIncl(sym)
-
 proc isNameChecked*(c: var CheckedPragmas; name: StrId; sym: SymId): bool =
   ## A raw annotation (e.g. from `push`) must share the key of its preserved
   ## form. Only fall back to the spelling when there is no template symbol.
   if sym != NoSymId:
-    result = c.isCustomChecked(sym)
+    result = c.custom.containsOrIncl(sym)
   else:
     result = name != StrId(0) and c.idents.containsOrIncl(name)
 
-proc isPragmaChecked*(c: var CheckedPragmas; pk: NimonyPragma; n: Cursor; kind: SymKind): bool =
+proc isPragmaChecked*(c: var CheckedPragmas; pk: NimonyPragma; n: Cursor; kind: SymKind;
+                      wrapped: bool): bool =
   ## `n` is the unwrapped pragma head. Use the same key whether `pk` came
   ## from the canonical spelling or an `ignoreStyle` lookup.
   if pk == CallConvP:
     # `callConv: X` shares a slot with a directly specified calling convention.
     result = not kind.isRoutine or c.callconv != NoCallConv
-    if not result:
+    # Only a bounded `kv` or `call` can have an argument after the head.
+    # The next token after a bare `callConv` is another pragma.
+    if not result and wrapped:
       var arg = n
       inc arg
-      c.callconv = callConvKind(arg)
+      if arg.isIdent:
+        c.callconv = callConvKind(arg)
   elif pk == PragmaP and (let sym = preservedPragmaSym(n); sym != NoSymId):
-    result = c.isCustomChecked(sym)
+    result = c.custom.containsOrIncl(sym)
   else:
     result = pk in c.pragmas
     if not result:
@@ -52,12 +53,11 @@ proc isChecked*(c: var CheckedPragmas; n: Cursor; kind: SymKind): bool =
   if not kind.isRoutine and callConvKind(n) != NoCallConv:
     result = true
   else:
-    var n2 = n
-    if n2.substructureKind == KvU or n2.exprKind == CallX:
-      inc n2
-    if (let pk = pragmaKind(n2); pk != NoPragma):
-      result = c.isPragmaChecked(pk, n2, kind)
-    elif kind.isRoutine and (let cc = callConvKind(n2); cc != NoCallConv):
+    let wrapped = n.substructureKind == KvU or n.exprKind == CallX
+    let head = if wrapped: n.sub else: n
+    if (let pk = pragmaKind(head); pk != NoPragma):
+      result = c.isPragmaChecked(pk, head, kind, wrapped)
+    elif kind.isRoutine and (let cc = callConvKind(head); cc != NoCallConv):
       result = c.callconv != NoCallConv
       if not result:
         c.callconv = cc

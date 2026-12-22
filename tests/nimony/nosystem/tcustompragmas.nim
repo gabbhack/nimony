@@ -13,8 +13,8 @@ type
 
   C* {.first, packed, first, second, packed.} = object
 
-# An attachment must not hide the bare pragma declaration marker.
-template meta*() {.first, pragma.}
+template meta*() {.first, pragma.} # An attachment must not hide the marker.
+type Marked* {.meta.} = object
 
 # The duplicate is introduced by expanding an alias, not by repeating a name.
 {.pragma: both, first, second.}
@@ -55,6 +55,9 @@ type
   ExplicitPacked* {.packed.} = object
 {.pop.}
 
+proc explicitConvention*() {.Call_Conv: cdecl, noconv.} = discard
+proc calledConvention*() {.Call_Conv(cdecl), noconv.} = discard
 {.push Call_Conv: cdecl.}
+proc pushedConvention*() = discard
 proc withConvention*() {.noconv.} = discard
 {.pop.}

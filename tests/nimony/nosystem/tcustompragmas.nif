@@ -1,5 +1,5 @@
 (.nif27)
-(.indexat 2829             )
+(.indexat 3239             )
 (stmts@,2,tests/nimony/nosystem/tcustompragmas.nim
  (type@5 :int.0.
   (i 64).
@@ -39,11 +39,15 @@
    (packed@9)
    (pragma@O second.0.))
   (object@2 .))
- (template@,F :meta.0.@9 x . .
+ (template@,E :meta.0.@9 x . .
   (params@E).
   (pragmas@H
    (pragma@2 first.0.)
    (pragma@9)). .)
+ (type@M,F :Marked.0.~H x .
+  (pragmas~9
+   (pragma@2 meta.0.))
+  (object@2 .))
  (pragmas@2,I
   (pragma both)first@E second@L)
  (proc@,J :aliased.0.@5 x . .
@@ -130,7 +134,25 @@
   (pragmas~B
    (packed@2))
   (object@2 .))
- (proc@,v :withConvention.0.@5 x . .
+ (proc@,u :explicitConvention.0.@5 x . .
+  (params@O).
+  (pragmas@R
+   (cdecl@D)).
+  (stmts@w
+   (discard .)))
+ (proc@,v :calledConvention.0.@5 x . .
+  (params@M).
+  (pragmas@P
+   (cdecl@C)).
+  (stmts@u
+   (discard .)))
+ (proc@,x :pushedConvention.0.@5 x . .
+  (params@M).
+  (pragmas
+   (cdecl@I,~1)).
+  (stmts@R
+   (discard .)))
+ (proc@,y :withConvention.0.@5 x . .
   (params@K).
   (pragmas@N
    (noconv@2)).
@@ -144,7 +166,8 @@
  (x B.0. 201)
  (x C.0. 201)
  (x meta.0. 114)
- (x aliased.0. 147)
+ (x Marked.0. 100)
+ (x aliased.0. 127)
  (x PushedType.0. 137)
  (x MixedType.0. 87)
  (x pushedProc.0. 111)
@@ -156,4 +179,7 @@
  (x Styled.0. 133)
  (x PushedPacked.0. 440)
  (x ExplicitPacked.0. 79)
- (x withConvention.0. 80))
+ (x explicitConvention.0. 80)
+ (x calledConvention.0. 111)
+ (x pushedConvention.0. 109)
+ (x withConvention.0. 110))

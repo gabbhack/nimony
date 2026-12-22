@@ -1,0 +1,4 @@
+tests/nimony/errmsgs/tcallconv_missing.nim(3, 15) Error: `callConv` pragma takes a calling convention identifier
+tests/nimony/errmsgs/tcallconv_missing.nim(4, 16) Error: `callConv` pragma takes a calling convention identifier
+tests/nimony/errmsgs/tcallconv_missing.nim(5, 17) Error: `callConv` pragma takes a calling convention identifier
+tests/nimony/errmsgs/tcallconv_missing.nim(6, 22) Error: `callConv` pragma takes a calling convention identifier
