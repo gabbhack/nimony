@@ -147,13 +147,17 @@ const
   UsedCheckedKinds = {LetY, VarY, ConstY, CursorY}
     ## the declarations that carry a `(used)` pragma past sem
 
-proc semPragma*(c: var SemContext; dest: var TokenBuf; n: var Cursor; crucial: var CrucialPragma; kind: SymKind) =
+proc semPragma*(c: var SemContext; dest: var TokenBuf; n: var Cursor; crucial: var CrucialPragma;
+                kind: SymKind; checked: var CheckedPragmas) =
   let pragmaStart = n
   var hasParRi = n.isTagLit # if false, has no arguments
   var start = default(Cursor)
   if n.substructureKind == KvU or n.exprKind == CallX:
     # `name: arg` and `name(args)` are the same pragma
     start = n; n = sub(n)
+  template skipPragma() =
+    n = pragmaStart
+    skip n
   template toPragmaArgs() =
     # step past the pragma name: enter a tag-form pragma's scope, or skip
     # the name ident inside an already entered `(kv ...)` wrapper
@@ -168,6 +172,9 @@ proc semPragma*(c: var SemContext; dest: var TokenBuf; n: var Cursor; crucial: v
     # downstream case branches still emit the canonical form into `dest`, so
     # the lowering pipeline never sees the user-written spelling.
     pk = pragmaKindByStyle(n.strId)
+    if pk != NoPragma and checked.isNameChecked(n.strId):
+      skipPragma()
+      return
   case pk
   of NoPragma:
     if kind.isRoutine and (let cc = callConvKind(n); cc != NoCallConv):
@@ -179,14 +186,18 @@ proc semPragma*(c: var SemContext; dest: var TokenBuf; n: var Cursor; crucial: v
       hasParRi = false
     else:
       let name = getIdent(n)
-      if name != StrId(0) and c.userPragmas.hasKey(name) and not hasParRi:
-        # custom pragma, cannot have arguments
+      let isAlias = not hasParRi and name != StrId(0) and c.userPragmas.hasKey(name)
+      let psym = if isAlias: NoSymId else: c.resolveCustomPragma(n)
+      if checked.isNameChecked(name, psym):
+        skipPragma()
+        return
+      if isAlias:
         inc n
         let pragBuf = addr c.userPragmas.getOrQuit(name)
         var read = beginRead(pragBuf[])
         while read.hasMore:
-          semPragma c, dest, read, crucial, kind
-      elif (let psym = c.resolveCustomPragma(n); psym != NoSymId):
+          semPragma c, dest, read, crucial, kind, checked
+      elif psym != NoSymId:
         # Pragma that resolves to a `template X {.pragma.}` declaration. Unlike
         # Nim (which drops `sfCustomPragma`), preserve it as
         # `(pragma <sym> <args>)` so it survives into the serialized decl and
@@ -736,7 +747,7 @@ proc semPragmas*(c: var SemContext; dest: var TokenBuf; n: var Cursor; crucial: 
             if checkedPragmas.isChecked(n, kind):
               skip n
             else:
-              semPragma c, dest, n, crucial, kind
+              semPragma c, dest, n, crucial, kind, checkedPragmas
     # A routine's own variable is not a declaration of the section: the
     # foreign-symbol pragmas are not for it (nimony-bugs-llms#900).
     let routineLocal = kind in {VarY, LetY} and c.currentScope.kind != ToplevelScope and
@@ -757,7 +768,7 @@ proc semPragmas*(c: var SemContext; dest: var TokenBuf; n: var Cursor; crucial: 
           if not pragmaOpen:
             dest.addParLe PragmasU, info
             pragmaOpen = true
-          semPragma c, dest, n2, crucial, kind
+          semPragma c, dest, n2, crucial, kind, checkedPragmas
     # `{.feature: "untyped".}` applies only within the current module, but the
     # relaxed semcheck it enables is needed at every instantiation site. Stamp
     # `UntypedP` onto generics/templates here so the flag travels with the

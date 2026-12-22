@@ -1,12 +1,12 @@
 import std / [sets]
 include ".." / lib / nifprelude
-import nimony_model, decls, asthelpers
+import nimony_model, decls
 
 type
   CheckedPragmas* = object
     pragmas: set[NimonyPragma]
     callconv: CallConv = NoCallConv
-    idents: HashSet[StrId]  # idents of user pragmas and macro pragmas
+    idents: HashSet[StrId]  # raw names without a template symbol
     custom: HashSet[SymId]  # resolved custom pragma templates
 
 proc preservedPragmaSym*(n: Cursor): SymId =
@@ -18,8 +18,19 @@ proc preservedPragmaSym*(n: Cursor): SymId =
       return arg.symId
   result = NoSymId
 
+proc isCustomChecked*(c: var CheckedPragmas; sym: SymId): bool =
+  result = c.custom.containsOrIncl(sym)
+
+proc isNameChecked*(c: var CheckedPragmas; name: StrId; sym = NoSymId): bool =
+  ## A raw annotation (e.g. from `push`) must share the key of its preserved
+  ## form. Only fall back to the spelling when there is no template symbol.
+  if sym != NoSymId:
+    result = c.isCustomChecked(sym)
+  else:
+    result = name != StrId(0) and c.idents.containsOrIncl(name)
+
 proc isChecked*(c: var CheckedPragmas; n: Cursor; kind: SymKind): bool =
-  ## Prevents duplicated pragmas by returning true when `CheckedPragmas` get the pragma that is given previously.
+  ## Raw custom pragmas are checked by `semPragma` after name resolution.
   result = false
   if not kind.isRoutine and callConvKind(n) != NoCallConv:
     result = true
@@ -42,7 +53,7 @@ proc isChecked*(c: var CheckedPragmas; n: Cursor; kind: SymKind): bool =
             if cc != NoCallConv:
               c.callconv = cc
       elif pk == PragmaP and (let sym = preservedPragmaSym(n2); sym != NoSymId):
-        result = c.custom.containsOrIncl(sym)
+        result = c.isCustomChecked(sym)
       else:
         result = pk in c.pragmas
         if not result:
@@ -51,5 +62,3 @@ proc isChecked*(c: var CheckedPragmas; n: Cursor; kind: SymKind): bool =
       result = c.callconv != NoCallConv
       if not result:
         c.callconv = cc
-    elif (let ident = getIdent(n2); ident != StrId(0)):
-      result = c.idents.containsOrIncl(ident)
