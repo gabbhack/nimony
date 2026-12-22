@@ -39,7 +39,22 @@ type
   Defaulted* = object
 {.pop.}
 
-# A builtin recognized by spelling still deduplicates on a single-pass field.
+# On single-pass fields the spelling and alias order must not matter.
 {.feature: "ignoreStyle".}
+{.pragma: myCursor, cursor.}
 type Styled* = object
-  x* {.first, Cursor, second, Cursor.}: int
+  x* {.first, cursor, second, Cursor.}: int
+  y* {.Cursor, CURSOR.}: int
+  z* {.Cursor, cursor.}: int
+  a* {.cursor, myCursor.}: int
+  b* {.myCursor, cursor.}: int
+
+{.push Packed.}
+type
+  PushedPacked* = object
+  ExplicitPacked* {.packed.} = object
+{.pop.}
+
+{.push Call_Conv: cdecl.}
+proc withConvention*() {.noconv.} = discard
+{.pop.}

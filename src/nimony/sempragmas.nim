@@ -172,7 +172,7 @@ proc semPragma*(c: var SemContext; dest: var TokenBuf; n: var Cursor; crucial: v
     # downstream case branches still emit the canonical form into `dest`, so
     # the lowering pipeline never sees the user-written spelling.
     pk = pragmaKindByStyle(n.strId)
-    if pk != NoPragma and checked.isNameChecked(n.strId):
+    if pk != NoPragma and checked.isPragmaChecked(pk, n, kind):
       skipPragma()
       return
   case pk
@@ -196,7 +196,10 @@ proc semPragma*(c: var SemContext; dest: var TokenBuf; n: var Cursor; crucial: v
         let pragBuf = addr c.userPragmas.getOrQuit(name)
         var read = beginRead(pragBuf[])
         while read.hasMore:
-          semPragma c, dest, read, crucial, kind, checked
+          if checked.isChecked(read, kind):
+            skip read
+          else:
+            semPragma c, dest, read, crucial, kind, checked
       elif psym != NoSymId:
         # Pragma that resolves to a `template X {.pragma.}` declaration. Unlike
         # Nim (which drops `sfCustomPragma`), preserve it as
