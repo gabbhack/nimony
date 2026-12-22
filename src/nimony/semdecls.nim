@@ -1981,30 +1981,17 @@ proc findMacroInvocs(c: SemContext; n: Cursor; kind: SymKind): seq[Cursor] =
     if n.substructureKind == PragmasU:
       n = sub(n) # bound the walk; peek only, never left
       while n.hasMore:
-        if n.exprKind == ErrX or n.substructureKind == KvU:
-          skip n
-        elif pragmaKind(n) != NoPragma or callConvKind(n) != NoCallConv or
-            (IgnoreStyleFeature in c.features and n.isIdent and
-             pragmaKindByStyle(n.strId) != NoPragma):
-          # known builtin pragma — skip; under ignoreStyle this also covers
-          # variants like `noInline` / `no_inline` so they don't get
-          # mis-routed to the macro-invocation path below.
-          skip n
-        else:
-          let hasParRi = n.isTagLit
-          let start = n
-          if n.exprKind == CallX:
-            inc n
-          let name = getIdent(n)
-          # `pragmaKind`: a builtin pragma in call syntax, `importc("x")`
-          if name != StrId(0) and pragmaKind(n) == NoPragma and
-              not isCustomPragmaTemplate(c, name) and
-              not (name in c.userPragmas and not hasParRi):
-            result.add start
-            n = start
-            skip n
-          else:
-            skip n
+        if n.exprKind != ErrX and n.substructureKind != KvU:
+          # Check the callee, not the `call` wrapper, for builtin spellings
+          # such as `importc("x")` and (under ignoreStyle) `Call_Conv(cdecl)`.
+          let head = if n.exprKind == CallX: n.sub else: n
+          if builtinPragmaKind(head, IgnoreStyleFeature in c.features) == NoPragma and
+              callConvKind(head) == NoCallConv:
+            let name = getIdent(head)
+            if name != StrId(0) and not isCustomPragmaTemplate(c, name) and
+                not (name in c.userPragmas and not n.isTagLit):
+              result.add n
+        skip n
 
 proc copyExcept(dest: var TokenBuf; n: var Cursor; excl: seq[Cursor]; i: var int) =
   ## Copies the subtree at `n` while dropping the subtrees listed in `excl`

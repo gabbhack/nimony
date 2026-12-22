@@ -34,3 +34,26 @@ type Plain = proc (x: int32): int32
 func thrice(x: int32): int32 = x * 3'i32
 let p: Plain = thrice
 echo p(3'i32)
+
+# A pushed raises belongs on the proc type even with noncanonical spelling.
+{.feature: "ignoreStyle".}
+{.push Raises.}
+type Raising = proc()
+{.pop.}
+proc canRaise() {.raises.} = discard
+let callback: Raising = canRaise
+discard callback
+
+# A pushed convention must not change a parameter's generic type key.
+type Box[T] = object
+  value: T
+{.push Call_Conv: cdecl.}
+type Inside = proc(x: int)
+{.pop.}
+{.pragma: asC, Call_Conv: cdecl.}
+{.push asC.}
+type ViaAlias = proc(x: int)
+{.pop.}
+type Outside = proc(x: int)
+proc sameBox(x: Box[Inside]): Box[Outside] = x
+proc sameAliasBox(x: Box[ViaAlias]): Box[Outside] = x

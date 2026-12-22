@@ -1,5 +1,5 @@
 (.nif27)
-(.indexat 2208             )
+(.indexat 3440             )
 (stmts@,2,tests/nimony/nosystem/tcustompragmas.nim
  (type@5 :int.0.
   (i 64).
@@ -39,11 +39,15 @@
    (packed@9)
    (pragma@O second.0.))
   (object@2 .))
- (template@,F :meta.0.@9 x . .
+ (template@,E :meta.0.@9 x . .
   (params@E).
   (pragmas@H
    (pragma@2 first.0.)
    (pragma@9)). .)
+ (type@M,F :Marked.0.~H x .
+  (pragmas~9
+   (pragma@2 meta.0.))
+  (object@2 .))
  (pragmas@2,I
   (pragma both)first@E second@L)
  (proc@,J :aliased.0.@5 x . .
@@ -95,7 +99,9 @@
   (pragmas
    (pragma~6,~3 tagged.0. 0@8))
   (object@2 .))
- (type@D,g :Styled.0.~8 x .
+ (pragmas@2,g
+  (pragma myCursor)cursor@I)
+ (type@D,h :Styled.0.~8 x .
   (pragmas)
   (object@2 .
    (fld~A,1 :x.0~3 x
@@ -103,8 +109,66 @@
      (pragma@2 first.0.)
      (cursor@9)
      (pragma@H second.0.))
-    (i@Z 64).)))
- (comment@Q,7 int.0. int.0.@,3 untyped.0.~7,O int.0.@E,a))(.index@,2,tests/nimony/nosystem/tcustompragmas.nim
+    (i@Z 64).)
+   (fld~A,2 :y.0~3 x
+    (pragmas
+     (cursor@2))
+    (i@K 64).)
+   (fld~A,3 :z.0~3 x
+    (pragmas
+     (cursor@2))
+    (i@K 64).)
+   (fld~A,4 :a.0~3 x
+    (pragmas
+     (cursor@2))
+    (i@M 64).)
+   (fld~A,5 :b.0~3 x
+    (pragmas
+     (cursor@F,~6))
+    (i@M 64).)))
+ (type@G,q :PushedPacked.0.~E x .
+  (pragmas
+   (packed~9,~2))
+  (object@2 .))
+ (type@T,r :ExplicitPacked.0.~R x .
+  (pragmas~B
+   (packed@2))
+  (object@2 .))
+ (proc@,u :explicitConvention.0.@5 x . .
+  (params@O).
+  (pragmas@R
+   (cdecl@D)).
+  (stmts@w
+   (discard .)))
+ (proc@,v :calledConvention.0.@5 x . .
+  (params@M).
+  (pragmas@P
+   (cdecl@C)).
+  (stmts@u
+   (discard .)))
+ (type@L,x :PushedCallback.0.~G x . .
+  (proctype@6
+   (notnil)
+   (params
+    (param@1 :x.1 . .
+     (i@3 64).)).
+   (pragmas
+    (nimcall))))
+ (proc@,y :pushedConvention.0.@5 x . .
+  (params@M
+   (param@1 :x.2 . .
+    (i@3 64).)).
+  (pragmas
+   (cdecl@I,~2)).
+  (stmts@X
+   (discard .)))
+ (proc@,z :withConvention.0.@5 x . .
+  (params@K).
+  (pragmas@N
+   (noconv@2)).
+  (stmts@a
+   (discard .)))
+ (comment@Q,7 int.0. int.0.@,3 untyped.0.~7,O int.0.@E,b int.0.~1,c int.0.~1,d int.0.@1,e int.0.@1,f int.0.@5,q int.0.@,r))(.index@,2,tests/nimony/nosystem/tcustompragmas.nim
  (x int.0. 88)
  (h first.0. 62)
  (h second.0. 78)
@@ -112,7 +176,8 @@
  (x B.0. 201)
  (x C.0. 201)
  (x meta.0. 114)
- (x aliased.0. 147)
+ (x Marked.0. 100)
+ (x aliased.0. 127)
  (x PushedType.0. 137)
  (x MixedType.0. 87)
  (x pushedProc.0. 111)
@@ -121,4 +186,11 @@
  (h tagged.0. 72)
  (x Annotated.0. 118)
  (x Defaulted.0. 137)
- (x Styled.0. 90))
+ (x Styled.0. 133)
+ (x PushedPacked.0. 440)
+ (x ExplicitPacked.0. 79)
+ (x explicitConvention.0. 80)
+ (x calledConvention.0. 111)
+ (x PushedCallback.0. 109)
+ (x pushedConvention.0. 144)
+ (x withConvention.0. 146))

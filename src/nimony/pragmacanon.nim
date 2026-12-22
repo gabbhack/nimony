@@ -1,6 +1,6 @@
 import std / [sets]
 include ".." / lib / nifprelude
-import nimony_model, decls
+import nimony_model, decls, identstyle
 
 type
   CheckedPragmas* = object
@@ -18,47 +18,48 @@ proc preservedPragmaSym*(n: Cursor): SymId =
       return arg.symId
   result = NoSymId
 
-proc isCustomChecked*(c: var CheckedPragmas; sym: SymId): bool =
-  result = c.custom.containsOrIncl(sym)
-
-proc isNameChecked*(c: var CheckedPragmas; name: StrId; sym = NoSymId): bool =
+proc isNameChecked*(c: var CheckedPragmas; name: StrId; sym: SymId): bool =
   ## A raw annotation (e.g. from `push`) must share the key of its preserved
   ## form. Only fall back to the spelling when there is no template symbol.
   if sym != NoSymId:
-    result = c.isCustomChecked(sym)
+    result = c.custom.containsOrIncl(sym)
   else:
     result = name != StrId(0) and c.idents.containsOrIncl(name)
 
-proc isChecked*(c: var CheckedPragmas; n: Cursor; kind: SymKind): bool =
-  ## Raw custom pragmas are checked by `semPragma` after name resolution.
-  result = false
-  if not kind.isRoutine and callConvKind(n) != NoCallConv:
-    result = true
-  else:
-    var n2 = n
-    if n2.substructureKind == KvU or n2.exprKind == CallX:
-      inc n2
-    if (let pk = pragmaKind(n2); pk != NoPragma):
-      if pk == CallConvP:
-        # callConv: X is a calling convention wrapper, treat like a calling convention
-        if not kind.isRoutine:
-          result = true
-        else:
-          result = c.callconv != NoCallConv
-          if not result:
-            # peek at the value to get the actual calling convention
-            var n3 = n2
-            inc n3
-            let cc = callConvKind(n3)
-            if cc != NoCallConv:
-              c.callconv = cc
-      elif pk == PragmaP and (let sym = preservedPragmaSym(n2); sym != NoSymId):
-        result = c.isCustomChecked(sym)
-      else:
-        result = pk in c.pragmas
-        if not result:
-          c.pragmas.incl pk
-    elif kind.isRoutine and (let cc = callConvKind(n2); cc != NoCallConv):
+proc builtinPragmaKind*(head: Cursor; ignoreStyle: bool): NimonyPragma =
+  result = pragmaKind(head)
+  if result == NoPragma and ignoreStyle and head.isIdent:
+    result = pragmaKindByStyle(head.strId)
+
+proc isChecked*(c: var CheckedPragmas; n: Cursor; kind: SymKind; ignoreStyle = false): bool =
+  ## Reject inapplicable pushed pragmas before opening the declaration's
+  ## pragma list: an empty list and a dot give different generic type keys.
+  let wrapped = n.substructureKind == KvU or n.exprKind == CallX
+  let head = if wrapped: n.sub else: n
+  let pk = builtinPragmaKind(head, ignoreStyle)
+  if pk == NoPragma:
+    # Raw custom pragmas are checked by `semPragma` after name resolution.
+    if not kind.isRoutine:
+      result = callConvKind(n) != NoCallConv
+    elif (let cc = callConvKind(head); cc != NoCallConv):
       result = c.callconv != NoCallConv
       if not result:
         c.callconv = cc
+    else:
+      result = false
+  elif pk == CallConvP:
+    # `callConv: X` shares a slot with a directly specified calling convention.
+    result = not kind.isRoutine or c.callconv != NoCallConv
+    # Only a bounded `kv` or `call` can have an argument after the head.
+    # The next token after a bare `callConv` is another pragma.
+    if not result and wrapped:
+      var arg = head
+      inc arg
+      if arg.isIdent:
+        c.callconv = callConvKind(arg)
+  elif pk == PragmaP and (let sym = preservedPragmaSym(head); sym != NoSymId):
+    result = c.custom.containsOrIncl(sym)
+  else:
+    result = pk in c.pragmas
+    if not result:
+      c.pragmas.incl pk
