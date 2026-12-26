@@ -34,7 +34,7 @@
 ## overrides the manifest's `(output …)`).
 
 import std / [os, syncio, strutils]
-import ".." / "lib" / [nifcore, nifcoreparse, argsfinder]
+import ".." / "lib" / [nifcore, nifcoreparse, argsfinder, vfs]
 
 type
   LinkFile = object
@@ -196,9 +196,20 @@ proc main =
 
   if m.apptype == "staticlib":
     # `ar` does not take link flags; only the objects are archived.
-    var args = @["rcs", output]
+    # `ar rcs` updates an existing archive, keeping members no longer in
+    # the manifest. Build a fresh archive and publish it only on success.
+    var tmp = atomicTempPath(output)
+    while vfsExists(tmp): tmp = atomicTempPath(output)
+    var args = @["rcs", tmp]
     for o in objs: args.add o.path
-    quit runTool(getEnv("AR", "ar"), args, output)
+    let status = runTool(getEnv("AR", "ar"), args, tmp)
+    if status != 0:
+      vfsRemove tmp
+      quit status
+    if not vfsMoveInto(tmp, output):
+      vfsRemove tmp
+      quit "niflink: cannot install archive " & output
+    quit 0
   else:
     var args: seq[string] = @[]
     # Each object is followed by its own per-file link flags, so library
