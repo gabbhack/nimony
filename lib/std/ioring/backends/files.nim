@@ -63,8 +63,8 @@ when defined(windows):
     ## with the narrowed fd, or a negated Win32 error code (the caller's
     ## `toErr` lumps them under `IOError`, so only the sign matters).
     let (access, disposition) = win32OpenArgs(mode)
-    let fn = newWideCString(path).toWideCString
-    let h = createFileW(fn, DWORD(access),
+    let fn = newWideCString(path)
+    let h = createFileW(fn.toWideCString, DWORD(access),
                         FILE_SHARE_READ or FILE_SHARE_WRITE, nil,
                         DWORD(disposition), FILE_ATTRIBUTE_NORMAL,
                         Handle 0)

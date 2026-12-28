@@ -56,6 +56,7 @@ when not (defined(cpu16) or defined(cpu8)):
     ## returns the length of a widestring. This traverses the whole string to
     ## find the binary zero end marker!
     result = 0
+    if w == nil: return
     while int16(w[result]) != 0'i16: inc result
 
   const
@@ -129,12 +130,21 @@ when not (defined(cpu16) or defined(cpu8)):
 
   func newWideCString*(size: int): WideCStringObj =
     result = default(WideCStringObj)
+    if size < 0 or size > (high(int) - 2) div 2: return
     createWide(result, size * 2 + 2)
+    if result.data == nil:
+      result.bytes = 0
+    else:
+      result[0] = Utf16Char(0)
 
   func newWideCString*(source: cstring, L: int): WideCStringObj =
     ## Warning:: `source` needs to be preallocated with the length `L`
     result = default(WideCStringObj)
+    if L < 0 or L > (high(int) - 2) div 2: return
     createWide(result, L * 2 + 2)
+    if result.data == nil:
+      result.bytes = 0
+      return
     var d = 0
     for ch in runes(source, L):
 
@@ -158,11 +168,11 @@ when not (defined(cpu16) or defined(cpu8)):
 
     result = newWideCString(s, s.len)
 
-  func newWideCString*(s: var string): WideCStringObj =
-    # seems to be a bit buggy ...
-    result = newWideCString(s.toCString, s.len)
+  func newWideCString*(s: string): WideCStringObj =
+    result = newWideCString(cast[cstring](readRawData(s)), s.len)
 
   func `$`*(w: WideCString, estimate: int, replacement: int = 0xFFFD): string =
+    if w == nil: return ""
     result = newStringOfCap(estimate + estimate shr 2)
 
     var i = 0
