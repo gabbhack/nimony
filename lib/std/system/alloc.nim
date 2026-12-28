@@ -428,13 +428,13 @@ const
 
 proc allocPages(a: var MemRegion, size: int): pointer =
   when nimMaxHeap != 0 and not nimHardenOutOfMem:
-    if a.occ + size > nimMaxHeap * 1024 * 1024:
+    if size > nimMaxHeap * 1024 * 1024 - a.occ:
       raiseOutOfMem()
   osAllocPages(size)
 
 proc tryAllocPages(a: var MemRegion, size: int): pointer =
   when nimMaxHeap != 0 and not nimHardenOutOfMem:
-    if a.occ + size > nimMaxHeap * 1024 * 1024:
+    if size > nimMaxHeap * 1024 * 1024 - a.occ:
       raiseOutOfMem()
   osTryAllocPages(size)
 
@@ -1137,12 +1137,20 @@ template fetchSharedCells(a, tc, s, size: untyped) {.untyped.} =
         compensateCounters(a, tc, size)
 
 template rawAllocAux(aligned: untyped) {.untyped.} =
+  when aligned:
+    if alignment < 0 or alignment > high(int) div 4:
+      return nil
+  let maxPad = when aligned: max(max(MemAlign, PageSize), alignment * 2)
+               else: max(MemAlign, PageSize)
+  if requestedSize < 0 or requestedSize > high(int) - bigChunkOverhead() - maxPad:
+    return nil
+  let req = max(requestedSize, 1)
   when nimMaxHeap != 0 and nimHardenOutOfMem:
     # The recoverable form of the `nimMaxHeap` cap. Checked here and not in
     # `allocPages`, because `nil` is already what every caller of `rawAlloc`
     # expects on failure, while `allocPages`' three callers dereference its
     # result immediately.
-    if a.occ + requestedSize > nimMaxHeap * 1024 * 1024:
+    if req > nimMaxHeap * 1024 * 1024 - a.occ:
       return nil
   when defined(nimTypeNames):
     inc(a.allocCounter)
@@ -1152,8 +1160,8 @@ template rawAllocAux(aligned: untyped) {.untyped.} =
   # separate instantiation so the C compiler does not emit
   # `smallChunkAlignOffset(0)`. (One declaration per name, `when` picks the
   # value: a name declared in both branches breaks Nimony's template expansion.)
-  var size = when aligned: roundup(requestedSize, max(MemAlign, alignment))
-             else: (requestedSize + (MemAlign - 1)) and not (MemAlign - 1)
+  var size = when aligned: roundup(req, max(MemAlign, alignment))
+             else: (req + (MemAlign - 1)) and not (MemAlign - 1)
   let alignOff = when aligned: smallChunkAlignOffset(alignment) else: 0
   sysAssert(size >= sizeof(FreeCell), "rawAlloc: requested size too small")
   sysAssert(size >= requestedSize, "insufficient allocated size!")
@@ -1244,7 +1252,7 @@ template rawAllocAux(aligned: untyped) {.untyped.} =
     # Since chunks are page-aligned, the needed padding is a compile-time
     # deterministic value rather than a worst-case estimate.
     let alignPad = when aligned: bigChunkAlignOffset(alignment) else: 0
-    size = requestedSize + bigChunkOverhead() + alignPad
+    size = req + bigChunkOverhead() + alignPad
     # allocate a large block
     var c = if size >= HugeChunkSize: getHugeChunk(a, size)
             else: getBigChunk(a, size)
@@ -1301,7 +1309,7 @@ proc rawAlloc(a: var MemRegion, requestedSize: int, alignment: int): pointer =
 
 proc rawAlloc0(a: var MemRegion, requestedSize: int): pointer =
   result = rawAlloc(a, requestedSize)
-  if result != nil: zeroMem(result, requestedSize)
+  if result != nil and requestedSize > 0: zeroMem(result, requestedSize)
 
 proc deallocOwnedCell(a: var MemRegion; c: PSmallChunk; f: ptr FreeCell) {.inline.} =
   ## The owner's half of freeing a small cell: `c` is `f`'s chunk and `a`
@@ -1372,6 +1380,7 @@ proc deallocOwnedCell(a: var MemRegion; c: PSmallChunk; f: ptr FreeCell) {.inlin
           freeBigChunk(a, cast[PBigChunk](c))
 
 proc rawDealloc(a: var MemRegion, p: pointer) =
+  if p == nil: return
   when defined(allocStats):
     statDel(p)
   when defined(nimTypeNames):
@@ -1518,6 +1527,7 @@ when not UseDestructors:
             sysAssert isAllocatedPtr(a, result), " result wrong pointer!"
 
 func ptrSize(p: pointer): int =
+  if p == nil: return 0
   when not UseDestructors:
     var x = cast[pointer](cast[int](p) -% sizeof(FreeCell))
     var c = pageAddr(p)
@@ -1543,9 +1553,10 @@ proc alloc(allocator: var MemRegion, size: Natural): pointer {.inline, gcsafe.} 
 
 proc alloc0(allocator: var MemRegion, size: Natural): pointer =
   result = alloc(allocator, size)
-  if result != nil: zeroMem(result, size)
+  if result != nil and size > 0: zeroMem(result, size)
 
 proc dealloc(allocator: var MemRegion, p: pointer) {.inline.} =
+  if p == nil: return
   when not UseDestructors:
     sysAssert(p != nil, "dealloc: p is nil")
     var x = cast[pointer](cast[int](p) -% sizeof(FreeCell))
@@ -1568,7 +1579,7 @@ proc realloc(allocator: var MemRegion, p: pointer, newsize: Natural): pointer =
     if result != nil and p != nil:
       copyMem(result, p, min(ptrSize(p), newsize))
       dealloc(allocator, p)
-  elif p != nil:
+  elif newsize == 0 and p != nil:
     dealloc(allocator, p)
 
 proc realloc0(allocator: var MemRegion, p: pointer, oldsize, newsize: Natural): pointer =
