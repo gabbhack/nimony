@@ -72,3 +72,67 @@ else:
       got += waitCompletions(comps)
     closeFd(a); closeFd(b)
     while pollCompletions(comps) > 0: discard
+
+  block closeBeforePollReusedFd:
+    # Exercises `OpQueue.shared` (`FifoStripe`) on a non-worker thread: ops
+    # queued on `fd1` and closed before any `pollCompletions` must complete
+    # with `ECancelled` and never arm against `fd2` when the OS reuses the fd.
+    let (fd1, peer1) = mkPair()
+    let (keepA, keepB) = mkPair()
+    var keepBuf = default(array[4, char])
+    let keepId = submitRead(keepA, addr keepBuf[0], 1, never)
+
+    var staleBuf = default(array[8, char])
+    staleBuf[0] = '!'
+    var pollRes = 0
+    var readRes = 0
+    let pollId = submitPollAdd(fd1, never, {evRead}, resPtr = addr pollRes)
+    let readId = submitRead(fd1, addr staleBuf[0], staleBuf.len, never,
+                            resPtr = addr readRes)
+    closeFd(fd1)
+    assert pollRes == ECancelled
+    assert readRes == ECancelled
+
+    let (fd2, peer2) = mkPair()
+    assert fd2 == fd1
+    var zmsg = "Z"
+    assert send(peer2, zmsg.toCString, 1, MSG_NOSIGNAL) == 1
+    var kmsg = "Q"
+    assert send(keepB, kmsg.toCString, 1, MSG_NOSIGNAL) == 1
+
+    var seenPoll = false
+    var seenRead = false
+    var seenKeep = false
+    while not seenPoll or not seenRead or not seenKeep:
+      let n = waitCompletions(comps)
+      for i in 0 ..< n:
+        if comps[i].id == pollId:
+          assert comps[i].op == opPollAdd
+          assert comps[i].fd == fd1
+          assert comps[i].result == ECancelled
+          seenPoll = true
+        elif comps[i].id == readId:
+          assert comps[i].op == opRead
+          assert comps[i].fd == fd1
+          assert comps[i].result == ECancelled
+          seenRead = true
+        elif comps[i].id == keepId:
+          assert comps[i].op == opRead
+          assert comps[i].fd == keepA
+          assert comps[i].result == 1
+          seenKeep = true
+    assert staleBuf[0] == '!'
+    assert keepBuf[0] == 'Q'
+
+    var freshBuf = default(array[8, char])
+    let freshId = submitRead(fd2, addr freshBuf[0], freshBuf.len, never)
+    let m = waitCompletions(comps)
+    assert m == 1
+    assert comps[0].id == freshId
+    assert comps[0].result == 1
+    assert freshBuf[0] == 'Z'
+
+    closeFd(peer1)
+    closeFd(fd2); closeFd(peer2)
+    closeFd(keepA); closeFd(keepB)
+    while pollCompletions(comps) > 0: discard

@@ -1,4 +1,4 @@
-import std/[syncio, streamio, channels, threadpool, atomics, typetraits]
+import std/[syncio, assertions, streamio, channels, threadpool, atomics, typetraits]
 
 # --- a byte pipe: another task produces the body --------------------------
 
@@ -135,6 +135,86 @@ proc leftoverDemo() {.raises.} =
   echo "send without a receiver: ", tx.send(track(6)),
        ", alive ", atomicLoad(alive, moAcquire)
 
+var wrapDestroyedMask: int
+var wrapDestroyedCount: int
+
+type
+  WrapTracked = object
+    id: int
+    payload: string
+
+proc `=destroy`(t: WrapTracked) {.sideEffect.} =
+  if t.id != 0:
+    let bit = 1 shl t.id
+    let prev = atomicFetchAdd(wrapDestroyedMask, bit, moRelaxed)
+    assert (prev and bit) == 0, "duplicate destruction of WrapTracked"
+    atomicInc wrapDestroyedCount
+  `=destroy`(t.payload)
+
+func `=wasMoved`(t: var WrapTracked) =
+  t.id = 0
+  `=wasMoved`(t.payload)
+
+proc `=dup`(t: WrapTracked): WrapTracked {.error.}
+proc `=copy`(dest: var WrapTracked; src: WrapTracked) {.error.}
+
+proc makeWrapTracked(id: int): WrapTracked =
+  WrapTracked(id: id, payload: "wrapped-heap-string-longer-than-14-bytes-" & $id)
+
+proc fillWrapped(tx: var Sender[WrapTracked]) {.raises.} =
+  let (rx, s) = channel[WrapTracked](4)
+  tx = s
+  for i in 1 .. 3:
+    assert tx.send(makeWrapTracked(i))
+  var got = WrapTracked(id: 0, payload: "")
+  assert rx.recv(got) and got.id == 1
+  assert rx.recv(got) and got.id == 2
+  # `head` is now at slot 2 of 4; sending 3 more wraps slots 0 and 1.
+  for i in 4 .. 6:
+    assert tx.send(makeWrapTracked(i))
+  # `rx` goes out of scope here while `tx` stays alive (`ringReaderGone`).
+
+proc wrappedLeftoverTest() {.raises.} =
+  # Case 1: Receiver drops while Sender stays alive (`ringReaderGone` -> `takeLeft`).
+  atomicStore(wrapDestroyedMask, 0, moRelease)
+  atomicStore(wrapDestroyedCount, 0, moRelease)
+  block:
+    var tx = Sender[WrapTracked]()
+    fillWrapped(tx)
+    let expectedMask = (1 shl 1) or (1 shl 2) or (1 shl 3) or
+                       (1 shl 4) or (1 shl 5) or (1 shl 6)
+    assert atomicLoad(wrapDestroyedCount, moAcquire) == 6
+    assert atomicLoad(wrapDestroyedMask, moAcquire) == expectedMask
+    assert not tx.send(makeWrapTracked(7))
+    assert atomicLoad(wrapDestroyedCount, moAcquire) == 7
+
+  # Case 2: Both Sender and Receiver go out of scope without draining wrapped ring.
+  atomicStore(wrapDestroyedMask, 0, moRelease)
+  atomicStore(wrapDestroyedCount, 0, moRelease)
+  block:
+    let (rx, tx) = channel[WrapTracked](4)
+    for i in 1 .. 3:
+      assert tx.send(makeWrapTracked(i))
+    var got = WrapTracked(id: 0, payload: "")
+    assert rx.recv(got) and got.id == 1
+    assert rx.recv(got) and got.id == 2
+    for i in 4 .. 6:
+      assert tx.send(makeWrapTracked(i))
+  assert atomicLoad(wrapDestroyedCount, moAcquire) == 6
+  assert atomicLoad(wrapDestroyedMask, moAcquire) ==
+    ((1 shl 1) or (1 shl 2) or (1 shl 3) or (1 shl 4) or (1 shl 5) or (1 shl 6))
+
+  # Case 3: Plain heap strings (> 14 bytes) wrapped in a capacity-4 channel.
+  block:
+    let (rx, tx) = channel[string](4)
+    for i in 1 .. 3:
+      assert tx.send("channel-wrap-heap-payload-item-number-" & $i)
+    var s = ""
+    assert rx.recv(s) and s == "channel-wrap-heap-payload-item-number-1"
+    assert rx.recv(s) and s == "channel-wrap-heap-payload-item-number-2"
+    for i in 4 .. 6:
+      assert tx.send("channel-wrap-heap-payload-item-number-" & $i)
+
 # --- values without pointers over any stream -------------------------------
 
 type
@@ -164,6 +244,7 @@ try:
   channelDemo()
   stressDemo()
   leftoverDemo()
+  wrappedLeftoverTest()
   wireDemo()
 except ErrorCode as e:
   echo "FAILED: ", e

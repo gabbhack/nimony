@@ -314,9 +314,13 @@ proc ringTryRead(g: Ring; p: pointer; maxLen: int): int =
   resume wake
 
 proc takeLeft(g: Ring): seq[char] =
-  ## What is still in the ring, with the lock held; whole records never wrap.
+  ## What is still in the ring, with the lock held.
   result = newSeq[char](g.len)
-  if g.len > 0: copyMem(addr result[0], addr g.data[g.head], g.len)
+  if g.len > 0:
+    let first = min(g.len, g.cap - g.head)
+    copyMem(addr result[0], addr g.data[g.head], first)
+    if g.len > first:
+      copyMem(addr result[first], addr g.data[0], g.len - first)
   g.head = 0
   g.len = 0
 
