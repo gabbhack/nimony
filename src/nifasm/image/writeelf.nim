@@ -40,10 +40,12 @@ proc remapSites(a: var GenContext; map: seq[int]; extra: var seq[int]) =
   a.remapListing(map)
   a.remapUnwind(map)
 
-proc layoutCode*(a: var GenContext; extra: var seq[int]) =
+proc layoutCode*(a: var GenContext; extra: var seq[int]; base = ElfHeadersSize) =
   ## The branch-relaxation passes both ELF writers run before `finalize`. Each
   ## moves code and hands back an old->new position map; `extra` is remapped with
-  ## the rest (the relocatable object's thread-local operand sites).
+  ## the rest (the relocatable object's thread-local operand sites). `base` is
+  ## where `.text` byte 0 lands relative to a 16-byte-aligned address
+  ## (`ElfHeadersSize` in a static executable, `0` in a relocatable `.o`).
   # Arch-agnostic jump threading + dead-jump prune runs FIRST (both arches): it removes
   # unconditional jumps to their own fall-through and threads branch chains, which also
   # exposes more rel8 opportunities for the x64 shortener below.
@@ -69,7 +71,7 @@ proc layoutCode*(a: var GenContext; extra: var seq[int]) =
     a.rootScope.syms = move syms
     for id in backwardBranchTargets(a.buf): alignLabels.add id
     remapSites(a, shortenX64Jumps(a.buf, alignLabels), extra)
-    remapSites(a, alignCodeX64(a.buf, alignLabels, base = ElfHeadersSize), extra)
+    remapSites(a, alignCodeX64(a.buf, alignLabels, base = base), extra)
 
 proc rejectExternCall(name: string) {.noreturn.} =
   quit "nifasm: `" & name & "` is an external symbol, which a static " &
