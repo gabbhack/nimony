@@ -38,10 +38,28 @@ func main =
   assert encode(@[byte 102, 111, 111]) == "Zm9v"
   assert encode(@[byte 0xfb, 0xff, 0xbf], safe = true) == "-_-_"
 
-  # encodeMime wraps into lines
+  # encodeMime wraps into lines (and disables wrapping when lineLen <= 0)
+  assert encodeMime("", lineLen = 0) == ""
+  assert encodeMime("", lineLen = -1) == ""
+  assert encodeMime("foobar", lineLen = 0) == "Zm9vYmFy"
+  assert encodeMime("foobar", lineLen = -1) == "Zm9vYmFy"
+  assert encodeMime(raw, lineLen = 0, safe = true) == "-_-_"
+  assert encodeMime(raw, lineLen = -5, safe = true) == "-_-_"
+  assert encodeMime("foo", lineLen = 1) == "Z\r\nm\r\n9\r\nv"
+  assert encodeMime("f", lineLen = 1, newLine = "\n") == "Z\ng\n=\n="
   assert encodeMime("foobar", lineLen = 4) == "Zm9v\r\nYmFy"
   assert encodeMime("foobar") == "Zm9vYmFy"  # fits one line
   assert encodeMime("foobar", lineLen = 4, newLine = "\n") == "Zm9v\nYmFy"
+  assert encodeMime("foobar", lineLen = 4, newLine = " \n ") == "Zm9v \n YmFy"
+  let sixty = "012345678901234567890123456789012345678901234567890123456789"
+  let b64Sixty = encode(sixty)
+  assert b64Sixty.len == 80
+  let mime76 = encodeMime(sixty, lineLen = 76)
+  assert mime76.len == 76 + 2 + 4
+  assert decode(mime76) == sixty
+  for ll in [-5, -1, 0, 1, 4, 75, 76]:
+    assert decode(encodeMime(data, lineLen = ll)) == data
+    assert decode(encodeMime(data, lineLen = ll, newLine = "\n", safe = true)) == data
 
   # strict URL-safe encoder: unpadded by default, padded on request
   assert encodeUrlSafe("") == ""

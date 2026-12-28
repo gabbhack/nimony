@@ -70,9 +70,12 @@ func encode*[T: byte|char](s: openArray[T]; safe = false): string =
 
 func encodeMime*(s: string; lineLen = 75; newLine = "\r\n"; safe = false): string =
   ## Encodes `s` to base64 (RFC 2045 MIME): the output is wrapped into lines of
-  ## at most `lineLen` characters, separated by `newLine`.
+  ## at most `lineLen` characters, separated by `newLine`. If `lineLen <= 0`,
+  ## no line wrapping is performed.
   runnableExamples:
     assert encodeMime("foobar", lineLen = 4) == "Zm9v\r\nYmFy"
+  if lineLen <= 0:
+    return encode(s, safe)
   let e = encode(s, safe)
   result = ""
   var i = 0
