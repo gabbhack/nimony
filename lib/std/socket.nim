@@ -597,16 +597,20 @@ func scratch*(s: var Socket; n: int): var openArray[char] =
   ## A writable staging area of at least `n` bytes, kept between calls so
   ## serializing a message does not allocate per message. Valid until the next
   ## `scratch`; `flush` is what sends it.
-  if s.wbuf.len < n:
-    s.wbuf = newSeq[char](n)
+  if n <= 0:
+    s.wbuf.setLen(0)
+    return toOpenArray(s.wbuf, 0, -1)
+  s.wbuf.setLen(n)
   toOpenArray(s.wbuf, 0, n - 1)
 
 proc flush*(s: var Socket; n: int; dl = never) {.passive, raises.} =
   ## Send the first `n` bytes of the staging area in one write. One write and
   ## not several because a frame split across writes is a frame a peer can be
   ## left half-way through.
-  if n <= 0: return
-  writeAll(s, addr s.wbuf[0], n, dl)
+  if n <= 0 or s.wbuf.len == 0: return
+  let count = min(n, s.wbuf.len)
+  writeAll(s, addr s.wbuf[0], count, dl)
+  s.wbuf.setLen(0)
 
 # ------------------------------------------------------ the datagram socket ---
 #
