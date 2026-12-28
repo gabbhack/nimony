@@ -76,10 +76,11 @@ proc shortJccOpcode(kind: RelocKind): byte =
   of rkJnp: 0x7B
   else: 0x74  # unreachable (guarded by isShrinkableX64)
 
-proc emitX64Nops(data: var Bytes; n: int) =
-  ## `n` bytes of x86 no-ops in as FEW instructions as possible (Intel's canonical
-  ## multi-byte NOP forms, up to 9 bytes each). A pad before a loop head is executed
-  ## on the fall-in path, so 11 × `0x90` would cost 11 decode slots where two long
+proc writeX64Nops(dst: ptr UncheckedArray[byte]; outPos: var int; n: int) =
+  ## Write `n` bytes of x86 no-ops at `dst[outPos]` in as FEW instructions as
+  ## possible (Intel's canonical multi-byte NOP forms, up to 9 bytes each),
+  ## advancing `outPos` by `n`. A pad before a loop head is executed on the
+  ## fall-in path, so 11 × `0x90` would cost 11 decode slots where two long
   ## NOPs cost two.
   # The 1- to 9-byte forms back to back, so the `k`-byte one starts at
   # `k*(k-1) div 2`. One flat array rather than an array of `seq`s, which is
@@ -98,7 +99,9 @@ proc emitX64Nops(data: var Bytes; n: int) =
   while r > 0:
     let k = min(r, 9)
     let start = k * (k - 1) div 2
-    for i in start ..< start + k: data.add Forms[i]
+    for i in 0 ..< k:
+      dst[outPos + i] = Forms[start + i]
+    outPos += k
     r -= k
 
 proc alignPointPositions(buf: Buffer; alignLabels: seq[int]): seq[int] =
@@ -170,18 +173,34 @@ proc alignCodeX64*(buf: var Buffer; alignLabels: seq[int]; alignment = 16;
     pads[i] = (alignment - (base + points[i] + shift) mod alignment) mod alignment
     shift += pads[i]
   # Rebuild the bytes with the pads in, building the old→new map alongside.
+  let newLen = oldLen + shift
   result = newSeq[int](oldLen + 1)
   var newData = initBytes()
-  var pi = 0
-  for oldI in 0 ..< oldLen:
-    if pi < points.len and points[pi] == oldI:
-      emitX64Nops(newData, pads[pi])
-      inc pi
-    result[oldI] = newData.len
-    newData.add buf.data[oldI]
-  if pi < points.len and points[pi] == oldLen:   # a point at the very end (degenerate)
-    emitX64Nops(newData, pads[pi])
-  result[oldLen] = newData.len
+  if newLen > 0:
+    newData.setLen(newLen)
+    let dst = cast[ptr UncheckedArray[byte]](newData.rawData)
+    var outPos = 0
+    var pi = 0
+    if oldLen > 0:
+      let src = cast[ptr UncheckedArray[byte]](buf.data.rawData)
+      var oldI = 0
+      while oldI < oldLen:
+        if pi < points.len and points[pi] == oldI:
+          writeX64Nops(dst, outPos, pads[pi])
+          inc pi
+        let spanEnd =
+          if pi < points.len and points[pi] < oldLen: points[pi]
+          else: oldLen
+        let spanLen = spanEnd - oldI
+        for k in 0 ..< spanLen:
+          result[oldI + k] = outPos + k
+        if spanLen > 0:
+          copyMem(addr dst[outPos], addr src[oldI], spanLen)
+          outPos += spanLen
+        oldI = spanEnd
+    if pi < points.len and points[pi] == oldLen:   # a point at the very end (degenerate)
+      writeX64Nops(dst, outPos, pads[pi])
+    result[oldLen] = outPos
   # Remap everything the buffer itself tracks; a label AT a point moves to the
   # aligned boundary (its pad sits before it).
   for k in 0 ..< buf.labels.len:
@@ -298,26 +317,42 @@ proc shortenX64Jumps*(buf: var Buffer; alignLabels: seq[int] = @[]): seq[int] =
   # ── pass B: rebuild the bytes; patch short jumps, re-track long relocs ──
   var newData = initBytes()
   var newRelocs: seq[RelocEntry] = @[]
-  oldI = 0
-  ri = 0
-  while oldI < oldLen:
-    if ri < relocs.len and relocs[ri].position == oldI:
-      let r = relocs[ri]
-      if isShrinkableX64(r.kind) and isShort[ri]:
-        let newSelf = result[r.position]
-        let newTgt = result[labelPos.getOrQuit(int(r.target))]
-        let disp = newTgt - (newSelf + 2)
-        newData.add(if r.kind == rkJmp: 0xEB'u8 else: shortJccOpcode(r.kind))
-        newData.add(byte(disp and 0xFF))
+  if newLen > 0 and oldLen > 0:
+    newData.setLen(newLen)
+    let dst = cast[ptr UncheckedArray[byte]](newData.rawData)
+    let src = cast[ptr UncheckedArray[byte]](buf.data.rawData)
+    var outPos = 0
+    oldI = 0
+    ri = 0
+    while oldI < oldLen:
+      if ri < relocs.len and relocs[ri].position == oldI:
+        let r = relocs[ri]
+        if isShrinkableX64(r.kind) and isShort[ri]:
+          let newSelf = result[r.position]
+          let newTgt = result[labelPos.getOrQuit(int(r.target))]
+          let disp = newTgt - (newSelf + 2)
+          dst[outPos] = if r.kind == rkJmp: 0xEB'u8 else: shortJccOpcode(r.kind)
+          dst[outPos + 1] = byte(disp and 0xFF)
+          outPos += 2
+        else:
+          if r.originalSize > 0:
+            copyMem(addr dst[outPos], addr src[oldI], r.originalSize)
+            outPos += r.originalSize
+          newRelocs.add RelocEntry(position: result[r.position], target: r.target,
+                                   kind: r.kind, originalSize: r.originalSize)
+        oldI += r.originalSize
+        inc ri
       else:
-        for j in 0 ..< r.originalSize: newData.add buf.data[oldI + j]
-        newRelocs.add RelocEntry(position: result[r.position], target: r.target,
-                                 kind: r.kind, originalSize: r.originalSize)
-      oldI += r.originalSize
-      inc ri
-    else:
-      newData.add buf.data[oldI]
-      inc oldI
+        let spanEnd =
+          if ri < relocs.len and relocs[ri].position > oldI:
+            min(relocs[ri].position, oldLen)
+          else:
+            oldLen
+        let spanLen = spanEnd - oldI
+        if spanLen > 0:
+          copyMem(addr dst[outPos], addr src[oldI], spanLen)
+          outPos += spanLen
+        oldI = spanEnd
 
   for k in 0 ..< buf.labels.len:
     buf.labels[k].position = result[buf.labels[k].position]
