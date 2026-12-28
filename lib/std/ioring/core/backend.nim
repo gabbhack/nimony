@@ -8,7 +8,8 @@
 
 import ./types
 import ./slots
-import std/[threadpool, ticketlocks, stripes, syncio]
+import std/[atomics, threadpool, ticketlocks, stripes, syncio]
+import std/private/syslocks
 
 const CqSize* = 4096
 const
@@ -291,6 +292,56 @@ proc complete*(slot: Slot; res: int) =
   let kind  = slot.op.kind
   gSlots[lane].freeSlot(slot)
   deliver(cont, resPtr, seqnum, kind, fd, res)
+
+proc cancelQueuedForFd*(q: var OpQueue; fd: cint; res: int): int =
+  ## Remove every un-issued op for `fd` from this lane's `own` and `shared`
+  ## queues and complete each with `res`, keeping ops for other descriptors in
+  ## FIFO order. Returns how many queued ops were cancelled.
+  if fd < 0: return 0
+  var cancelled: seq[OpContext] = @[]
+  if isPoolWorker() and q.lane == threadIdx and q.own.count > 0 and
+      q.own.data.len > 0:
+    let mask = q.own.mask
+    var r = q.own.head and mask
+    var w = r
+    var kept = 0
+    for i in 0 ..< q.own.count:
+      let idx = r and mask
+      r = (r + 1) and mask
+      if q.own.data[idx].fd == fd:
+        cancelled.add q.own.data[idx]
+      else:
+        if w != idx:
+          q.own.data[w] = q.own.data[idx]
+        w = (w + 1) and mask
+        inc kept
+    q.own.head = q.own.head and mask
+    q.own.count = kept
+  if atomicLoad(q.shared.count, moAcquire) > 0:
+    acquireSys(q.shared.lock)
+    if q.shared.count > 0 and q.shared.data.len > 0:
+      let mask = q.shared.data.len - 1
+      var r = q.shared.head and mask
+      var w = r
+      var kept = 0
+      for i in 0 ..< q.shared.count:
+        let idx = r and mask
+        r = (r + 1) and mask
+        if q.shared.data[idx].fd == fd:
+          cancelled.add q.shared.data[idx]
+        else:
+          if w != idx:
+            q.shared.data[w] = q.shared.data[idx]
+          w = (w + 1) and mask
+          inc kept
+      q.shared.head = q.shared.head and mask
+      q.shared.tail = w
+      atomicStore(q.shared.count, kept, moRelaxed)
+    releaseSys(q.shared.lock)
+  for i in 0 ..< cancelled.len:
+    let op = cancelled[i]
+    deliver(op.cont, op.res, op.seqnum, op.kind, op.fd, res)
+  result = cancelled.len
 
 proc newSlot*(lane: int; op: OpContext): nil Slot =
   ## Allocate the slot for a dequeued `op`. When there is no memory for one,

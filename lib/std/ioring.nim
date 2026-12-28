@@ -505,17 +505,19 @@ proc waitCompletions*(comps: var openArray[IoCompletion]): int =
     if result > 0: return
 
 proc cancelPendingOps(fd: cint): int =
-  ## The platform-neutral half of `closeFd`: cancel any ops still in flight on
-  ## `fd` so their continuations are resumed (with a cancellation result)
-  ## instead of leaking, and deregister the fd from the backend — all before
-  ## the actual close. Previously `closeFd` only called close(2): the backend
-  ## never found out (so epoll/kqueue kept a registration for a possibly-reused
-  ## fd number) and any pending slot for this fd stayed in use forever — a
-  ## permanent slot-arena leak for every fd closed with an op in flight.
+  ## The platform-neutral half of `closeFd`: cancel any ops still queued or in
+  ## flight on `fd` so their continuations are resumed (with a cancellation
+  ## result) instead of leaking or arming against a reused descriptor number,
+  ## and deregister the fd from the backend — all before the actual close.
+  ## Previously `closeFd` only cancelled already-materialized slots (and before
+  ## that only called close(2)): ops still sitting in `gOpQueues[lane]` survived
+  ## `closeFd` and were armed on the next `poll` against whatever fresh
+  ## descriptor reused the same number.
   ##
-  ## Order matters: deregister from the backend *before* the close, so a fresh
-  ## fd that the OS immediately reuses for the same number cannot race with a
-  ## stale registration/slot that still refers to it.
+  ## Order matters: remove queued ops and deregister from the backend *before*
+  ## the close, so a fresh fd that the OS immediately reuses for the same number
+  ## cannot race with a stale queued op, registration, or slot that still refers
+  ## to it.
   ##
   ## **Scope: this thread's lane only** (see `ioLane`). Slot arenas are
   ## per-lane and unlocked, so a fd must be closed from the same thread that
@@ -527,8 +529,10 @@ proc cancelPendingOps(fd: cint): int =
   ##
   ## Returns how many ops were cancelled, which is what lets `submitPollRemove`
   ## tell its caller whether anything was actually in flight.
+  if fd < 0: return 0
   result = 0
   let lane = ioLane()
+  result += gOpQueues[lane].cancelQueuedForFd(fd, ECancelled)
   if backendRelays.forgetFd != nil:
     backendRelays.forgetFd(fd)
   for s in gSlots[lane].slotsForFd(fd):
@@ -562,7 +566,9 @@ proc submitPollRemove*(fd: cint): int {.discardable.} =
   ## drain an op submitted moments ago has no slot yet: this reports `0`, the op
   ## is armed immediately afterwards, and the slot leaks — the exact bug the
   ## proc exists to fix. `pollCompletions` drains for the same reason.
-  ## (`closeFd` drains only on illumos; elsewhere it keeps that narrow gap.)
+  ## (`closeFd` cancels queued ops directly via `cancelPendingOps` without
+  ## issuing them to the kernel first, except on illumos where it polls once to
+  ## materialize physical AIO requests.)
   when hasIocp:
     # No safe cancel-without-close here: the kernel owns each op's OVERLAPPED
     # until it acknowledges, and `closesocket` — what aborts them — is what this
@@ -609,7 +615,7 @@ when defined(posix):
     discard posixClose(fd)
 
   proc closeFd*(fd: cint) =
-    ## Close `fd`: cancel this lane's in-flight ops on it (see
+    ## Close `fd`: cancel this lane's queued and in-flight ops on it (see
     ## `cancelPendingOps`), deregister it from the backend, then close(2).
     when defined(illumos):
       # Materialize queued ops before closing a descriptor they still name.

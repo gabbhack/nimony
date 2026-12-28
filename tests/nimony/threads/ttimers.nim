@@ -197,4 +197,86 @@ else:
       if not poolHelp(): discard reactorPoll(1)
     echo "sleepAsync done=", sleepsDone, " early=", sleepsEarly
 
+  var workerCloseDone = 0
+
+  proc workerQueuedCloseChain() {.passive.} =
+    # Exercises `OpQueue.own` (`LocalRing`) on a pool worker thread: submit ops
+    # on `fd1`, immediately `closeFd(fd1)` before yielding/polling, reuse the
+    # descriptor number for `fd2`, and verify the stale ops were cancelled with
+    # `ECancelled` without touching `fd2` or `staleBuf`.
+    let (fd1, peer1) = mkPair()
+    let (keepA, keepB) = mkPair()
+    var keepBuf = default(array[4, char])
+    var keepRes = 0
+    let keepId = submitRead(keepA, addr keepBuf[0], 1, never,
+                            resPtr = addr keepRes)
+    var staleBuf = default(array[8, char])
+    staleBuf[0] = '!'
+    var pollRes = 0
+    var readRes = 0
+    let pollId = submitPollAdd(fd1, never, {evRead}, resPtr = addr pollRes)
+    let readId = submitRead(fd1, addr staleBuf[0], staleBuf.len, never,
+                            resPtr = addr readRes)
+    closeFd(fd1)
+    assert pollRes == ECancelled
+    assert readRes == ECancelled
+    let (fd2, peer2) = mkPair()
+    assert fd2 == fd1
+    var wmsg = "W"
+    assert send(peer2, wmsg.toCString, 1, MSG_NOSIGNAL) == 1
+    var kmsg = "K"
+    assert send(keepB, kmsg.toCString, 1, MSG_NOSIGNAL) == 1
+
+    sleepAsync(afterMs(5))
+    assert staleBuf[0] == '!'
+
+    var freshBuf = default(array[8, char])
+    var freshRes = 0
+    let k = delay()
+    discard submitRead(fd2, addr freshBuf[0], freshBuf.len, afterMs(5000),
+                       k, addr freshRes)
+    suspend()
+    assert freshRes == 1
+    assert freshBuf[0] == 'W'
+
+    var localComps = default(array[8, IoCompletion])
+    var seenPoll = false
+    var seenRead = false
+    var seenKeep = false
+    let deadline = afterMs(5000)
+    while (not seenPoll or not seenRead or not seenKeep) and monoNow() < deadline:
+      let n = pollCompletions(localComps)
+      for i in 0 ..< n:
+        if localComps[i].id == pollId:
+          assert localComps[i].op == opPollAdd
+          assert localComps[i].fd == fd1
+          assert localComps[i].result == ECancelled
+          seenPoll = true
+        elif localComps[i].id == readId:
+          assert localComps[i].op == opRead
+          assert localComps[i].fd == fd1
+          assert localComps[i].result == ECancelled
+          seenRead = true
+        elif localComps[i].id == keepId:
+          assert localComps[i].op == opRead
+          assert localComps[i].fd == keepA
+          assert localComps[i].result == 1
+          seenKeep = true
+    assert seenPoll and seenRead and seenKeep
+    assert keepRes == 1 and keepBuf[0] == 'K'
+    assert staleBuf[0] == '!'
+
+    closeFd(peer1)
+    closeFd(fd2); closeFd(peer2)
+    closeFd(keepA); closeFd(keepB)
+    while pollCompletions(localComps) > 0: discard
+    atomicStore(workerCloseDone, 1, moRelease)
+
+  block workerCloseQueuedBeforePoll:
+    submit(delay(workerQueuedCloseChain()))
+    let stop = afterMs(5000)
+    while atomicLoad(workerCloseDone, moAcquire) == 0 and monoNow() < stop:
+      discard
+    assert atomicLoad(workerCloseDone, moAcquire) == 1
+
 {.feature: "assumeSync".}  # test program: globals shared freely

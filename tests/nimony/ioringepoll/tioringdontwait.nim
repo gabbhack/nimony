@@ -198,4 +198,44 @@ else:
     closeFd(a)
     while pollCompletions(comps) > 0: discard
 
+  block closeQueuedBeforePollReusedFd:
+    # Regression under `-d:nimIoringNoUring` (epoll): ops submitted on `fd1`
+    # and closed via `closeFd(fd1)` before `pollCompletions` runs must complete
+    # with `ECancelled` rather than arming against `fd2` when the descriptor
+    # integer is reused.
+    let (fd1, peer1) = mkPair()
+    var staleBuf = default(array[8, char])
+    staleBuf[0] = '!'
+    let pollId = submitPollAdd(fd1, never, {evRead})
+    let readId = submitRead(fd1, addr staleBuf[0], staleBuf.len, never)
+    closeFd(fd1)
+
+    let (fd2, peer2) = mkPair()
+    assert fd2 == fd1
+    var z = "Z"
+    assert send(peer2, z.toCString, 1, MSG_NOSIGNAL) == 1
+
+    var gotPoll = false
+    var gotRead = false
+    while not gotPoll or not gotRead:
+      let n = waitCompletions(comps)
+      for i in 0 ..< n:
+        if comps[i].id == pollId:
+          assert comps[i].op == opPollAdd and comps[i].result == ECancelled
+          gotPoll = true
+        elif comps[i].id == readId:
+          assert comps[i].op == opRead and comps[i].result == ECancelled
+          gotRead = true
+    assert staleBuf[0] == '!'
+
+    var freshBuf = default(array[8, char])
+    let freshId = submitRead(fd2, addr freshBuf[0], freshBuf.len, never)
+    let m = waitCompletions(comps)
+    assert m == 1 and comps[0].id == freshId and comps[0].result == 1
+    assert freshBuf[0] == 'Z'
+
+    closeFd(peer1)
+    closeFd(fd2); closeFd(peer2)
+    while pollCompletions(comps) > 0: discard
+
 {.feature: "assumeSync".}  # test program: globals shared freely
