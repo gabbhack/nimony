@@ -166,8 +166,8 @@ proc getTempDir*(): string {.tags: [ReadEnvEffect, ReadIOEffect].} =
       let size = getTempPath(0, nil)
       # If the function fails, the return value is zero.
       if size > 0:
-        let buffer = newWideCString(size.int).toWideCString()
-        if getTempPath(size, buffer) > 0:
+        let buffer = newWideCString(size.int)
+        if getTempPath(size, buffer.toWideCString()) > 0:
           result = $buffer
     elif defined(android):
       # Apps cannot write `/data/local/tmp` under SELinux, so honour the
