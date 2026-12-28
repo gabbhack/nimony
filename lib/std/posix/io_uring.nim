@@ -529,6 +529,49 @@ type
     payloadlen*: uint32
     flags*: MsgFlags
 
+  StatxTimestamp* = object
+    tv_sec*: int64
+    tv_nsec*: uint32
+    reserved: int32
+
+  Statx* = object
+    stx_mask*: uint32
+    stx_blksize*: uint32
+    stx_attributes*: uint64
+    stx_nlink*: uint32
+    stx_uid*: uint32
+    stx_gid*: uint32
+    stx_mode*: uint16
+    spare0: array[1, uint16]
+    stx_ino*: uint64
+    stx_size*: uint64
+    stx_blocks*: uint64
+    stx_attributes_mask*: uint64
+    stx_atime*: StatxTimestamp
+    stx_btime*: StatxTimestamp
+    stx_ctime*: StatxTimestamp
+    stx_mtime*: StatxTimestamp
+    stx_rdev_major*: uint32
+    stx_rdev_minor*: uint32
+    stx_dev_major*: uint32
+    stx_dev_minor*: uint32
+    stx_mnt_id*: uint64
+    stx_dio_mem_align*: uint32
+    stx_dio_offset_align*: uint32
+    stx_subvol*: uint64
+    stx_atomic_write_unit_min*: uint32
+    stx_atomic_write_unit_max*: uint32
+    stx_atomic_write_segments_max*: uint32
+    stx_dio_read_offset_align*: uint32
+    stx_atomic_write_unit_max_opt*: uint32
+    spare2: array[1, uint32]
+    spare3: array[8, uint64]
+
+when sizeof(StatxTimestamp) != 16:
+  {.error: "unexpected sizeof(StatxTimestamp)".}
+when sizeof(Statx) != 256:
+  {.error: "unexpected sizeof(Statx)".}
+
 const
   STATX_BASIC_STATS* = {STATX_TYPE, STATX_MODE, STATX_NLINK, STATX_UID,
                         STATX_GID, STATX_ATIME, STATX_MTIME, STATX_CTIME,
@@ -538,8 +581,8 @@ const
   URING_CMD_FIXED* = not 0u
   TIMEOUT_CLOCK_MASK* = {TIMEOUT_BOOTTIME, TIMEOUT_REALTIME}
   TIMEOUT_UPDATE_MASK* = {TIMEOUT_UPDATE, LINK_TIMEOUT_UPDATE}
-  SPLICE_F_FD_IN_FIXED* = 1u shl 32
-  NOTIF_USAGE_ZC_COPIED* = 1u shl 32
+  SPLICE_F_FD_IN_FIXED* = 1'u32 shl 31
+  NOTIF_USAGE_ZC_COPIED* = 1'u32 shl 31
   ACCEPT_MULTISHOT* = 1u shl 0
   CQE_BUFFER_SHIFT* = 16
   OFF_SQ_RING*: Off = 0
@@ -685,7 +728,7 @@ type
 
   CqRing* = object of Ring
     flags*: ptr CqringFlags
-    overflow*: ptr int
+    overflow*: ptr uint32
     cqes*: pointer
   
   Queue* = object
@@ -704,7 +747,7 @@ proc newRing(fd: FileHandle; offset: ptr CqringOffsets; size: uint32): CqRing {.
   result = CqRing(
     size: size, ring: ring, mapLen: mapLen,
     cqes: ring + offset.cqes,
-    overflow: cast[ptr int](ring + offset.overflow),
+    overflow: cast[ptr uint32](ring + offset.overflow),
     flags: cast[ptr CqringFlags](ring + offset.flags),
     head: cast[ptr uint32](ring + offset.head),
     tail: cast[ptr uint32](ring + offset.tail),
@@ -1108,7 +1151,7 @@ proc fallocate*(sqe: ptr Sqe; fd: FileHandle; mode: FileMode; offset: Off; len: 
   sqe.prepRw(OP_FALLOCATE, fd, len, mode.int, offset)
 
 proc statx*(sqe: ptr Sqe; fd: FileHandle; path: var string; flags: uint32;
-            mask: StatxFields; buf: ptr Stat): ptr Sqe =
+            mask: StatxFields; buf: ptr Statx): ptr Sqe =
   ## `flags` stays a raw `AT_*` word: those bits start at `AT_SYMLINK_NOFOLLOW`
   ## (0x100) with nothing below them, so they do not form a set of enum.
   var m = mask
@@ -1281,9 +1324,9 @@ proc timeout_remove*(sqe: ptr Sqe; timeout_user_data: pointer; flags: TimeoutFla
   sqe.opFlags.timeoutFlags = flags
   sqe.prepRw(OP_TIMEOUT_REMOVE, -1.cint, timeout_user_data, 0, 0)
 
-proc link_timeout*(sqe: ptr Sqe; ts: Timespec; flags: TimeoutFlags): ptr Sqe =
+proc link_timeout*(sqe: ptr Sqe; ts: ptr Timespec; flags: TimeoutFlags): ptr Sqe =
   sqe.opFlags.timeoutFlags = flags
-  sqe.prepRw(OP_LINK_TIMEOUT, -1.cint, cast[pointer](ts.addr), 1, 0)
+  sqe.prepRw(OP_LINK_TIMEOUT, -1.cint, cast[pointer](ts), 1, 0)
 
 
 proc cancel*[T: SomeNumber | pointer](sqe: ptr Sqe; cancelUserData: T; flags: AsyncCancelFlags = {}): ptr Sqe =
@@ -1357,13 +1400,14 @@ proc msg_ring*(sqe: ptr Sqe; ring_fd: FileHandle; res: int; user_data: uint64; u
 
 proc fsetxattr*(sqe: ptr Sqe; fd: FileHandle; name: var string; value: var string; flags: XattrFlags = {}): ptr Sqe =
   sqe.opFlags.xattrFlags = flags
-  # TODO: which len?
-  sqe.prepRw(OP_FSETXATTR, fd, cast[pointer](name.toCString), name.len, cast[pointer](value.toCString))
+  let valueLen = uint32(value.len)
+  sqe.prepRw(OP_FSETXATTR, fd, cast[pointer](name.toCString), valueLen, cast[pointer](value.toCString))
 
 proc setxattr*(sqe: ptr Sqe, name: var string; value: var string; path: var string; flags: XattrFlags = {}): ptr Sqe =
   sqe.opFlags.xattrFlags = flags
   sqe.cmd.addr3 = cast[pointer](path.toCString)
-  sqe.prepRw(OP_SETXATTR, 0.cint, cast[pointer](name.toCString), name.len, cast[pointer](value.toCString))
+  let valueLen = uint32(value.len)
+  sqe.prepRw(OP_SETXATTR, 0.cint, cast[pointer](name.toCString), valueLen, cast[pointer](value.toCString))
 
 proc fgetxattr*(sqe: ptr Sqe; fd: FileHandle; name: var string; buf: pointer; len: int): ptr Sqe =
   sqe.prepRw(OP_FGETXATTR, fd, cast[pointer](name.toCString), len, buf)
