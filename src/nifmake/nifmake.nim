@@ -510,8 +510,8 @@ when defined(windows):
     result = setFileTime(h, nil, nil, addr ft) != 0
     discard closeHandle(h)
 else:
-  var AtFdCwd {.importc: "AT_FDCWD", header: "<fcntl.h>".}: cint
-  var UtimeOmit {.importc: "UTIME_OMIT", header: "<sys/stat.h>".}: clong
+  let AtFdCwd {.importc: "AT_FDCWD", header: "<fcntl.h>".}: cint
+  let UtimeOmit {.importc: "UTIME_OMIT", header: "<sys/stat.h>".}: clong
   proc utimensat(dirfd: cint; path: cstring; times: ptr array[2, Timespec];
                  flags: cint): cint {.importc, header: "<sys/stat.h>".}
 
@@ -523,7 +523,11 @@ else:
     ts[0].tv_nsec = UtimeOmit   # leave the access time alone
     ts[1].tv_sec = posix.Time(ns div 1_000_000_000'i64)
     ts[1].tv_nsec = clong(ns mod 1_000_000_000'i64)
-    result = utimensat(AtFdCwd, cstring(path), addr ts, 0) == 0
+    when defined(nimony):
+      var p = path
+      result = utimensat(AtFdCwd, p.toCString, addr ts, 0) == 0
+    else:
+      result = utimensat(AtFdCwd, cstring(path), addr ts, 0) == 0
 
 proc bumpOutputs(sc: var StatCache; node: Node; stamp: int64) =
   ## The node's outputs keep their content but must say "up to date with
@@ -1200,16 +1204,17 @@ proc generateMakefile(dag: Dag; filename: string) =
         content.add " " & mescape(input)
     content.add "\n"
 
-    # Command line
+    # Command line: `expandCommand` already shell-quotes every argument, and
+    # Make passes tab-indented recipes directly to `/bin/sh` after expanding `$`.
     let expandedCmd = expandCommand(dag.commands[node.cmdIdx], node.inputs, node.outputs, node.args, dag.baseDir)
-    content.add "\t" & mescape(expandedCmd) & "\n\n"
+    content.add "\t" & expandedCmd.replace("$", "$$") & "\n\n"
 
   # Add clean target
   content.add "clean:\n"
   content.add "\trm -f"
   for node in dag.nodes:
     for output in node.outputs:
-      content.add " " & mescape(output)
+      content.add " " & quoteShell(output).replace("$", "$$")
   content.add "\n"
 
   writeFile(filename, content)

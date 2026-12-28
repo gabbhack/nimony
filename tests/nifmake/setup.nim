@@ -217,3 +217,42 @@ for (scenario, dependency) in [("bump-input", "(input \"gen\")"),
   require(healthy.contains("total=1"),
           scenario & ": a job ran again on content it had read:\n" & healthy)
   echo "nifmake: ", scenario, " after a failure passed"
+
+block:
+  # `nifmake makefile`: recipe lines are handed to `/bin/sh` by Make, so
+  # `expandCommand`'s shell-quoted arguments must keep unescaped argument
+  # separators and colons while doubling `$` to `$$`.
+  let dir = cache / "makefile-gen"
+  if dirExists(dir): removeDir(dir)
+  createDir(dir)
+  let app = nifString(getAppFilename())
+  let firstOut = dir / "first"
+  let secondOut = dir / "second"
+  let graph = "(.nif27)\n(stmts\n" &
+    "(cmd :first " & app & " \"--job:first\" " & nifString("--dir:" & dir) & " (args))\n" &
+    "(cmd :second " & app & " \"--job:second\" " & nifString("--dir:" & dir) & ")\n" &
+    "(do first (input) (output " & nifString(firstOut) & ") (args \"--note:a b$val\"))\n" &
+    "(do second (input " & nifString(firstOut) & ") (output " & nifString(secondOut) & "))\n" &
+    ")\n"
+  let graphFile = dir / "build.nif"
+  let mkFile = dir / "Makefile"
+  writeFile(graphFile, graph)
+  let (genOut, genCode) = execCmdEx(nifmake & " --makefile:" & mkFile.quoteShell &
+    " makefile " & graphFile.quoteShell)
+  require(genCode == 0 and fileExists(mkFile),
+          "makefile generation failed:\n" & genOut)
+  let mk = readFile(mkFile)
+  require(not mk.contains("--job\\:first"),
+          "recipe escaped `:` with mescape:\n" & mk)
+  require(mk.contains("$$val"),
+          "recipe did not double `$` for Make:\n" & mk)
+  let makeExe = findExe("make")
+  if makeExe.len > 0:
+    let (makeOut, makeCode) = execCmdEx(makeExe.quoteShell & " -f " & mkFile.quoteShell)
+    require(makeCode == 0, "`make -f` execution failed:\n" & makeOut & "\nMakefile:\n" & mk)
+    require(fileExists(firstOut) and fileExists(secondOut),
+            "`make -f` did not produce expected outputs")
+    let (cleanOut, cleanCode) = execCmdEx(makeExe.quoteShell & " -f " & mkFile.quoteShell & " clean")
+    require(cleanCode == 0 and not fileExists(firstOut) and not fileExists(secondOut),
+            "`make -f ... clean` failed:\n" & cleanOut)
+  echo "nifmake: makefile generation and execution passed"
