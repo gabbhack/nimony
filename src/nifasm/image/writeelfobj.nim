@@ -174,7 +174,7 @@ proc writeElfObject*(a: var GenContext; outfile: string) {.canRaise.} =
   for ext in a.extProcs:
     for cs in ext.callSites: tlsSites.add cs
   for (pos, _) in a.tlvSites: tlsSites.add pos
-  layoutCode(a, tlsSites)
+  layoutCode(a, tlsSites, base = 0)
   block:
     var k = nX64Tls
     for e in 0 ..< a.extProcs.len:
