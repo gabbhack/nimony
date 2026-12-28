@@ -110,6 +110,14 @@ assert reversed("a⃞b⃞c⃞") == "c⃞b⃞a⃞"
 assert reversed("ὕαλονϕαγεῖνδύναμαιτοῦτοοὔμεβλάπτει") == "ιετπάλβεμὔοοτῦοτιαμανύδνῖεγαϕνολαὕ"
 assert reversed("Јамогујестистаклоитоминештети") == "итетшенимотиолкатситсејугомаЈ"
 assert reversed("Կրնամապակիուտեևինծիանհանգիստչըներ") == "րենըչտսիգնահնաիծնիևետւոիկապամանրԿ"
+assert reversed("") == ""
+assert reversed("\u0301") == "\u0301"
+assert reversed("\u0301\u0308") == "\u0301\u0308"
+assert reversed("\u0301a") == "a\u0301"
+assert validateUtf8(reversed("\u0301a")) == -1
+assert reversed("\u0301\u0308a") == "a\u0301\u0308"
+assert reversed("\u0301\u20DDab\u0302c\u0308\u0304") == "c\u0308\u0304b\u0302a\u0301\u20DD"
+assert validateUtf8(reversed("\u0301\u20DDab\u0302c\u0308\u0304")) == -1
 assert len(toRunes("as⃝df̅")) == runeLen("as⃝df̅")
 const test = "as⃝"
 assert lastRune(test, test.len-1)[1] == 3
@@ -211,6 +219,33 @@ block stripTests:
     assert(strip("¿Question?", trailing = false, runes = toOpenArray(["¿".asRune], 0, 0)) == "Question?")
     assert(strip("×text×", leading = false, runes = toOpenArray(["×".asRune], 0, 0)) == "×text")
     assert(strip("×text×", trailing = false, runes = toOpenArray(["×".asRune], 0, 0)) == "text×")
+
+  block: # multi-byte UTF-8 runes ending in 0x85/0xA0 and multi-byte Unicode whitespace
+    # Non-whitespace runes whose final UTF-8 byte is 0x85 or 0xA0 must not be torn.
+    for word in ["hello★", "★", "ȅ", "Ѡ", "א", "゠", "₠", "😅", "😠"]:
+      assert strip(word) == word
+      assert validateUtf8(strip(word)) == -1
+      assert strip(" \t\u0085\u00A0\u2003\u3000" & word & "\u3000\u2003\u00A0\u0085\t ") == word
+      assert strip("\u3000" & word & "\u3000", leading = false) == "\u3000" & word
+      assert strip("\u3000" & word & "\u3000", trailing = false) == word & "\u3000"
+      assert strip("\u3000" & word & "\u3000", leading = false, trailing = false) == "\u3000" & word & "\u3000"
+
+    # 2-byte and 3-byte Unicode whitespace in default unicodeSpaces
+    assert strip("\u0085\u00A0\u1680\u2000\u2003\u200A\u2028\u2029\u202F\u205F\u3000") == ""
+    assert strip("\u3000\u2003", leading = false) == ""
+    assert strip("\u3000\u2003", trailing = false) == ""
+    assert strip("\u3000\u2003", leading = false, trailing = false) == "\u3000\u2003"
+    assert strip("", leading = false, trailing = false) == ""
+
+    # Explicit 3-byte BOM (\uFEFF) and 4-byte runes in custom `runes`
+    let bom = [Rune(0xFEFF)]
+    assert strip("\uFEFFhello★\uFEFF", runes = bom) == "hello★"
+    assert strip("\uFEFFhello★\uFEFF", leading = false, runes = bom) == "\uFEFFhello★"
+    assert strip("\uFEFFhello★\uFEFF", trailing = false, runes = bom) == "hello★\uFEFF"
+
+    # Truncated UTF-8 followed by trailing whitespace must not read past stripped bytes
+    assert strip("\xE2\x80\t") == "\xE2\x80"
+    assert strip("a \xE2") == "a \xE2"
 
 block repeatTests:
   assert repeat('c'.Rune, 5) == "ccccc"
