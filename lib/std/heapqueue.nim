@@ -117,10 +117,13 @@ func contains*[T: Equatable](heap: HeapQueue[T]; x: T): bool =
   ## Whether `x` is in `heap` (shortcut for `find(heap, x) >= 0`).
   find(heap, x) >= 0
 
-proc del*[T: Comparable](heap: var HeapQueue[T]; index: Natural) =
+proc del*[T: Comparable](heap: var HeapQueue[T]; index: int) =
   ## Removes the element at internal `index`, keeping the heap invariant.
+  ## Out-of-bounds indices are ignored.
+  if index < 0 or index >= heap.data.len:
+    return
   let last = heap.data.len - 1
-  if index >= last:
+  if index == last:
     discard heap.data.pop()
   else:
     swap(heap.data[index], heap.data[last])
