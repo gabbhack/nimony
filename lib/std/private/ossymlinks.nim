@@ -132,9 +132,9 @@ proc createSymlink*(src, dest: string) {.noWeirdTarget, raises.} =
     # allows anyone with developer mode on to create a link
     let flag = dirExists(src).uint32 or SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE
 
-    var wSrc = newWideCString(src).toWideCString()
-    var wDst = newWideCString(dest).toWideCString()
-    if createSymbolicLinkW(wDst, wSrc, flag) == 0 or getLastError() != 0:
+    let wSrc = newWideCString(src)
+    let wDst = newWideCString(dest)
+    if createSymbolicLinkW(wDst.toWideCString(), wSrc.toWideCString(), flag) == 0 or getLastError() != 0:
       raiseOSError(osLastError(), "(" & src & ", " & dest & ")")
   else:
     if symlink(src.toCString(), dest.toCString()) != 0:
@@ -153,9 +153,9 @@ proc createHardlink*(src, dest: string) {.noWeirdTarget, raises.} =
   var dest = dest
 
   when defined(windows):
-    var wSrc = newWideCString(src).toWideCString()
-    var wDst = newWideCString(dest).toWideCString()
-    if createHardLinkW(wDst, wSrc, nil) == 0:
+    let wSrc = newWideCString(src)
+    let wDst = newWideCString(dest)
+    if createHardLinkW(wDst.toWideCString(), wSrc.toWideCString(), nil) == 0:
       raiseOSError(osLastError(), "(" & src & ", " & dest & ")")
   else:
     if link(src.toCString(), dest.toCString()) != 0:
