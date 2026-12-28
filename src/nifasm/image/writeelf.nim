@@ -109,6 +109,15 @@ proc placeZeroGvars(a: var GenContext) =
   a.bssZeroOffset = 0
   a.bssZeroSyms.setLen 0
 
+proc writeZeros(f: FileStream; count: int) {.canRaise.} =
+  if count <= 0: return
+  var zeros = default(array[4096, byte])
+  var rem = count
+  while rem > 0:
+    let chunk = min(rem, zeros.len)
+    f.writeData(addr zeros[0], chunk)
+    rem -= chunk
+
 proc writeElf*(a: var GenContext; outfile: string) {.canRaise.} =
   rejectExternCalls(a)
   var noExtra: seq[int] = @[]
@@ -405,10 +414,7 @@ proc writeElf*(a: var GenContext; outfile: string) {.canRaise.} =
   if code.len > 0:
     f.writeData(code.rawData, code.len)
     # Pad to page boundary
-    let padding = int(textMemSize - textFileSize)
-    if padding > 0:
-      var zeros = newSeq[byte](padding)
-      f.writeData(unsafeAddr zeros[0], padding)
+    writeZeros(f, int(textMemSize - textFileSize))
 
   # Write the initialized .bss image (constant static initializers), if any. The
   # remaining memsz beyond its high-water mark is zero-filled by the loader.
@@ -421,20 +427,21 @@ proc writeElf*(a: var GenContext; outfile: string) {.canRaise.} =
     # `.strtab` and `.shstrtab` follow in the non-loaded tail, read straight from the
     # file by section header, then the section header table itself.
     var pos = uint64(f.getPosition())
-    template pad8() =
-      while (pos and 7) != 0:
-        f.write 0'u8; inc pos
+    template padTo(align: uint64) =
+      let pad = (align - (pos and (align - 1'u64))) and (align - 1'u64)
+      if pad > 0'u64:
+        writeZeros(f, int(pad))
+        pos += pad
     # `.eh_frame` starts its own PT_LOAD, so it is padded to a PAGE, not to 8: the
     # kernel maps a segment from a page-aligned file offset, and `ehSegOff` above
     # computed that same boundary.
-    while (pos and (pageSize - 1)) != 0:
-      f.write 0'u8; inc pos
+    padTo(pageSize)
     let ehFrameOff = pos
     if ehFrameOff != ehSegOff:
       quit "nifasm: `.eh_frame` file offset disagrees with its PT_LOAD"
     if ehFrame.len > 0:
       f.writeData(unsafeAddr ehFrame[0], ehFrame.len); pos += ehFrame.len.uint64
-    pad8()
+    padTo(8'u64)
     let symtabOff = pos
     if symtab.len > 0:
       f.writeData(unsafeAddr symtab[0], symtab.len); pos += symtab.len.uint64
@@ -451,7 +458,7 @@ proc writeElf*(a: var GenContext; outfile: string) {.canRaise.} =
       shstr.add 0'u8
     let shstrOff = pos
     f.writeData(unsafeAddr shstr[0], shstr.len); pos += shstr.len.uint64
-    pad8()
+    padTo(8'u64)
     let shoff = pos
     var shdrs: seq[Elf64_Shdr] = @[]
     shdrs.add initShdr(0, SHT_NULL, 0, 0, 0, 0, 0, 0, 0, 0)
