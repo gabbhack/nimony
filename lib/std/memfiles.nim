@@ -39,10 +39,10 @@ type
       fHandle*: Handle   ## **Caution**: Windows specific public field to allow
                          ## even more low level trickery.
       mapHandle*: Handle ## **Caution**: Windows specific public field.
-      wasOpened*: bool   ## **Caution**: Windows specific public field.
     else:
       handle*: cint      ## **Caution**: Posix specific public field.
       flags: cint        ## **Caution**: Platform specific private field.
+    wasOpened*: bool     ## **Caution**: Tracks whether this MemFile is open.
 
 when defined(windows):
   type OsFileHandle = Handle
@@ -118,10 +118,21 @@ proc open*(filename: string, mode: FileMode = fmRead,
   ##   mm_half = memfiles.open("/tmp/test.mmap", mode = fmReadWrite, mappedSize = 512)
   ##   ```
   result = default(MemFile)
+  when defined(windows):
+    result.fHandle = INVALID_HANDLE_VALUE
+  else:
+    result.handle = -1
+
+  if isOom(filename):
+    raise OutOfMemError
+
   # The file can be resized only when write mode is used:
   if mode == fmAppend:
     # quit "The append mode is not supported."
     raise BadOperation
+
+  if mappedSize < -1 or offset < 0:
+    raise ValueError
 
   assert newFileSize == -1 or mode != fmRead
   var readonly = mode == fmRead
@@ -141,14 +152,21 @@ proc open*(filename: string, mode: FileMode = fmRead,
 
     template fail(errCode: OSErrorCode, msg: string) =
       rollback()
-      if not result.fHandle.isNil: discard closeHandle(result.fHandle)
-      if not result.mapHandle.isNil: discard closeHandle(result.mapHandle)
+      if result.fHandle != INVALID_HANDLE_VALUE and not result.fHandle.isNil:
+        discard closeHandle(result.fHandle)
+        result.fHandle = INVALID_HANDLE_VALUE
+      if not result.mapHandle.isNil:
+        discard closeHandle(result.mapHandle)
+        result.mapHandle = Handle 0
       raiseOSError(errCode, msg)
       # return false
       #raise newException(IOError, msg)
 
     var filename = filename
-    result.fHandle = createFileW(newWideCString(filename).toWideCString,
+    let wFilename = newWideCString(filename)
+    if isOom(filename):
+      raise OutOfMemError
+    result.fHandle = createFileW(wFilename.toWideCString,
                                 # GENERIC_ALL != (GENERIC_READ or GENERIC_WRITE)
                                 if readonly: desiredAccess else: desiredAccess or GENERIC_WRITE,
                                 if readonly: shareMode else: shareMode or FILE_SHARE_WRITE,
@@ -164,35 +182,40 @@ proc open*(filename: string, mode: FileMode = fmRead,
     if (let e = setFileSize(result.fHandle, newFileSize);
         e != 0.OSErrorCode): fail(e, "error setting file size")
 
-    # since the strings are always 'nil', we simply always call
-    # CreateFileMappingW which should be slightly faster anyway:
-    result.mapHandle = createFileMappingW(
-      result.fHandle, nil,
-      if readonly: PAGE_READONLY else: PAGE_READWRITE,
-      0, 0, nil)
-
-    if result.mapHandle.isNil:
-      fail(osLastError(), "error creating mapping")
-
-    result.mem = mapViewOfFileEx(
-      result.mapHandle,
-      if readonly: FILE_MAP_READ else: FILE_MAP_READ or FILE_MAP_WRITE,
-      DWORD(offset shr 32),
-      DWORD(offset and 0xffffffff),
-      WinSizeT(if mappedSize == -1: 0 else: mappedSize),
-      nil)
-
-    if result.mem == nil:
-      fail(osLastError(), "error mapping view")
-
     var hi: DWORD = DWORD(0)
     let low = getFileSize(result.fHandle, addr(hi))
-    if low == INVALID_FILE_SIZE:
+    if low == INVALID_FILE_SIZE and getLastError() != NO_ERROR:
       fail(osLastError(), "error getting file size")
+    let fileSize = (int64(hi) shl 32) or int64(uint32(low))
+    if int64(offset) > fileSize:
+      fail(OSErrorCode(87), "offset exceeds file size")
+    let availSize = (fileSize - int64(offset)).int
+    if mappedSize != -1:
+      result.size = min(availSize, mappedSize)
     else:
-      var fileSize = (int64(hi) shl 32) or int64(uint32(low))
-      if mappedSize != -1: result.size = min(fileSize, mappedSize).int
-      else: result.size = fileSize.int
+      result.size = availSize
+
+    if result.size > 0:
+      # since the strings are always 'nil', we simply always call
+      # CreateFileMappingW which should be slightly faster anyway:
+      result.mapHandle = createFileMappingW(
+        result.fHandle, nil,
+        if readonly: PAGE_READONLY else: PAGE_READWRITE,
+        0, 0, nil)
+
+      if result.mapHandle.isNil:
+        fail(osLastError(), "error creating mapping")
+
+      result.mem = mapViewOfFileEx(
+        result.mapHandle,
+        if readonly: FILE_MAP_READ else: FILE_MAP_READ or FILE_MAP_WRITE,
+        DWORD(offset shr 32),
+        DWORD(offset and 0xffffffff),
+        WinSizeT(if mappedSize == -1: 0 else: result.size),
+        nil)
+
+      if result.mem == nil:
+        fail(osLastError(), "error mapping view")
 
     result.wasOpened = true
     if not allowRemap and result.fHandle != INVALID_HANDLE_VALUE:
@@ -202,31 +225,32 @@ proc open*(filename: string, mode: FileMode = fmRead,
   else:
     template fail(errCode: OSErrorCode, msg: string) =
       rollback()
-      if result.handle >= 0: discard close(result.handle)
+      if result.handle >= 0:
+        discard close(result.handle)
+        result.handle = -1
       raiseOSError(errCode, msg)
 
     var flags = (if readonly: O_RDONLY else: O_RDWR) or O_CLOEXEC
 
+    var filename = filename
+    let fc = filename.toCString()
+    if isOom(filename):
+      raise OutOfMemError
+
     if newFileSize != -1:
       flags = flags or O_CREAT or O_TRUNC
       var permissionsMode = Mode(S_IRUSR or S_IWUSR)
-      var filename = filename
-      let fc = filename.toCString()
-      if fc.isNil:
-        raise OutOfMemError
       result.handle = cint(pcall(createOpen(fc, flags, permissionsMode)))
       if result.handle >= 0:
         if (let e = setFileSize(result.handle, newFileSize);
             e != 0.OSErrorCode): fail(e, "error setting file size")
     else:
-      var filename = filename
-      let fc = filename.toCString()
-      if fc.isNil:
-        raise OutOfMemError
       result.handle = cint(pcall(open(fc, flags)))
 
     if result.handle < 0:
-      fail(OSErrorCode(int32(0 - result.handle)), "error opening file")
+      let err = int32(0 - result.handle)
+      result.handle = -1
+      fail(OSErrorCode(err), "error opening file")
 
     if mappedSize != -1: # XXX Logic here differs from `when windows` branch ..
       result.size = mappedSize # .. which always fstats&Uses min(mappedSize, st).
@@ -234,7 +258,10 @@ proc open*(filename: string, mode: FileMode = fmRead,
       var stat: Stat = default(Stat) # ^^.. but some FSes (eg. Linux HugeTLBfs) round to 2MiB.
       let sr = pcall(fstat(result.handle, stat))
       if sr >= 0:
-        result.size = stat.st_size.int # int may be 32-bit-unsafe for 2..<4 GiB
+        let fileSize = stat.st_size.int # int may be 32-bit-unsafe for 2..<4 GiB
+        if offset > fileSize:
+          fail(OSErrorCode(EINVAL), "offset exceeds file size")
+        result.size = fileSize - offset
       else:
         fail(OSErrorCode(int32(0 - sr)), "error getting file size")
 
@@ -243,11 +270,15 @@ proc open*(filename: string, mode: FileMode = fmRead,
     if int(result.flags and MAP_PRIVATE) == 0:
       result.flags = result.flags or MAP_SHARED
 
-    let pr = if readonly: PROT_READ else: PROT_READ or PROT_WRITE
-    result.mem = mmap(nil, csize_t(result.size), pr, result.flags, result.handle, offset)
-    if mmapFailed(result.mem):
-      fail(OSErrorCode(mmapErrno(result.mem)), "file mapping failed")
+    if result.size > 0:
+      let pr = if readonly: PROT_READ else: PROT_READ or PROT_WRITE
+      result.mem = mmap(nil, csize_t(result.size), pr, result.flags, result.handle, offset)
+      if mmapFailed(result.mem):
+        fail(OSErrorCode(mmapErrno(result.mem)), "file mapping failed")
+    else:
+      result.mem = nil
 
+    result.wasOpened = true
     if not allowRemap and result.handle >= 0:
       if pcall(close(result.handle)) >= 0:
         result.handle = -1
@@ -255,24 +286,37 @@ proc open*(filename: string, mode: FileMode = fmRead,
 proc close*(f: var MemFile) {.raises.} =
   ## closes the memory mapped file `f`. All changes are written back to the
   ## file system, if `f` was opened with write access.
+  if not f.wasOpened:
+    f.size = 0
+    f.mem = nil
+    when defined(windows):
+      f.fHandle = Handle 0
+      f.mapHandle = Handle 0
+    else:
+      f.handle = -1
+    return
 
   var error = false
   var lastErr {.noinit.}: OSErrorCode
 
   when defined(windows):
-    if f.wasOpened:
+    if f.mem != nil:
       error = unmapViewOfFile(f.mem).isFail
-      if not error:
-        error = closeHandle(f.mapHandle).isFail
-        if not error and f.fHandle != INVALID_HANDLE_VALUE:
-          discard closeHandle(f.fHandle)
-          f.fHandle = INVALID_HANDLE_VALUE
       if error:
         lastErr = osLastError()
+    if not error and not f.mapHandle.isNil:
+      error = closeHandle(f.mapHandle).isFail
+      if error:
+        lastErr = osLastError()
+    if not error and f.fHandle != INVALID_HANDLE_VALUE and not f.fHandle.isNil:
+      discard closeHandle(f.fHandle)
+      f.fHandle = INVALID_HANDLE_VALUE
   else:
-    let mr = pcall(munmap(f.mem, csize_t(f.size)))
-    error = mr < 0
-    lastErr = if mr < 0: OSErrorCode(int32(0 - mr)) else: OSErrorCode(0)
+    if f.mem != nil and f.size > 0:
+      let mr = pcall(munmap(f.mem, csize_t(f.size)))
+      if mr < 0:
+        error = true
+        lastErr = OSErrorCode(int32(0 - mr))
     if f.handle >= 0:
       let cr = pcall(close(f.handle))
       if cr < 0:
@@ -281,11 +325,11 @@ proc close*(f: var MemFile) {.raises.} =
 
   f.size = 0
   f.mem = nil
+  f.wasOpened = false
 
   when defined(windows):
     f.fHandle = Handle 0
     f.mapHandle = Handle 0
-    f.wasOpened = false
   else:
     f.handle = -1
 
