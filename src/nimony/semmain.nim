@@ -28,7 +28,7 @@ import nimony_model, symtabs, builtintypes, decls, programs, sigmatch, conceptca
   semos, langmodes, derefs, vtables_frontend,
   contracts_fir, exprexec, semimport, module_plugins, sem, templates, typeprops
 import ".." / finalir / finalir
-when not defined(nimony):
+when not defined(nimony) and defined(validatePasses) and not defined(skipPostSemValidator):
   import ".." / validator / phase_validator
 
 type
@@ -786,12 +786,11 @@ proc maybeValidatePostSem(dest: var TokenBuf; moduleName: string) =
   ## Validate that `dest` conforms to the published subset of `doc/tags.md`:
   ## the post-sem vocabulary plus the Final IR's control flow.
   ## Reports violations on stderr and aborts with a non-zero exit status so
-  ## that drift from the spec is a hard error. Active by default in host-Nim
-  ## builds; nimony's own bootstrap build skips this until the validator
-  ## (`phase_validator.nim` / `tags_grammar.nim`) compiles under nimony.
-  ## `-d:skipPostSemValidator` opts out (used by Windows CI — see hastur's
-  ## `validatePassesFlag`).
-  when not defined(nimony) and not defined(skipPostSemValidator):
+  ## that drift from the spec is a hard error. Active when built with
+  ## `-d:validatePasses` (enabled on CI and via `NIMONY_VALIDATE=1` — see
+  ## hastur's `validatePassesFlag`); nimony's own bootstrap build and
+  ## `-d:skipPostSemValidator` skip it.
+  when not defined(nimony) and defined(validatePasses) and not defined(skipPostSemValidator):
     let phase = postFinalIrPhase()
     let violations = validate(dest, phase)
     if violations.len > 0:

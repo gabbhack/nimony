@@ -25,11 +25,10 @@ import nimony_model, staticmatches, symtabs, builtintypes, decls, asthelpers,
 
 import ".." / gear2 / modnames
 import ".." / models / [tags, nifindex_tags]
-when not defined(nimony):
+when not defined(nimony) and defined(validatePasses) and not defined(skipPostSemValidator):
   # The validator currently uses Nim idioms (slice operators, openArray
   # tricks, etc.) that nimony does not implement yet, so the import is
-  # gated to host-Nim builds. Once tags_grammar / phase_validator compile
-  # under nimony, drop this guard.
+  # gated to host-Nim `-d:validatePasses` builds.
   import ".." / validator / phase_validator
 
 proc semStmt*(c: var SemContext; dest: var TokenBuf; n: var Cursor; isNewScope: bool)
