@@ -290,10 +290,18 @@ type
     toolName: string
     args: string
 
+  DriverCache = ref object
+    ## Caches shared across the driver's `preparse`, frontend dep walk and
+    ## backend dep walk for one `buildGraph` invocation.
+    deps: DepsCache
+    pairs: Table[string, FilePair]
+    pluginImports: Table[string, seq[string]]
+
   DepContext = object
     forceRebuild: bool
     cmd: Command
     nifler, nimsem: string
+    niflerMtime: int64
     config: NifConfig
     stdOptionKey: string ## the option key of the modules in the stdlib cache;
                          ## that of every other one is `config.optionKey`
@@ -301,9 +309,7 @@ type
     nodes: seq[Node]
     rootNode: Node
     processedModules: Table[string, int] # modname -> index to c.nodes
-    pairs: Table[string, FilePair] ## source path -> its pair: an import edge names
-                                   ## a module again for every importer, and naming one
-                                   ## costs a path normalisation plus a `relativePath` per search path
+    cache: DriverCache
     inPluginImports: bool ## a plugin may import the module that declares it
     moduleFlags: set[ModuleFlag]
     isGeneratingFinal: bool
@@ -317,6 +323,13 @@ type
     passL: seq[string]
     passC: seq[string]
 
+proc newDriverCache(): DriverCache =
+  DriverCache(
+    deps: newDepsCache(),
+    pairs: initTable[string, FilePair](),
+    pluginImports: initTable[string, seq[string]]()
+  )
+
 proc toPair(c: var DepContext; f: string): FilePair =
   if f.endsWith(".nif"):
     # For .p.nif files (e.g. from compile-time eval snippets), extract the
@@ -324,12 +337,12 @@ proc toPair(c: var DepContext; f: string): FilePair =
     result = FilePair(nimFile: f, modname: extractModuleSuffix(f))
   else:
     # `config.paths` and `config.stdcachePath` are fixed once a DepContext exists
-    result = c.pairs.getOrDefault(f)
+    result = c.cache.pairs.getOrDefault(f)
     if result.modname.len == 0:
       let shared = inStdcache(c.config, f)
       result = FilePair(nimFile: f, modname: moduleSuffix(f, c.config),
                         std: shared, sharedParse: shared)
-      c.pairs[f] = result
+      c.cache.pairs[f] = result
 
 proc modulePair(c: var DepContext; f: string): FilePair =
   ## `toPair` for a module, not an include file: a module's name must not
@@ -359,8 +372,10 @@ proc processInclude(c: var DepContext; it: var Cursor; current: Node) =
           if f1.plugin.len > 0:
             discard "ignore plugin include file, will cause an error in sem.nim"
             continue
-          let f2 = resolveImport(c.config.paths, current.files[current.active].nimFile,
-                                 c.config.expandMM(f1.path))
+          let r = resolveImportCached(c.cache.deps, c.config.paths,
+                                      current.files[current.active].nimFile,
+                                      c.config.expandMM(f1.path))
+          let f2 = r.path
           # check for recursive include files:
           var isRecursive = false
           for i in 0 ..< current.includeStack.len:
@@ -368,7 +383,7 @@ proc processInclude(c: var DepContext; it: var Cursor; current: Node) =
               isRecursive = true
               break
 
-          if not isRecursive and semos.fileExists(f2):
+          if not isRecursive and r.exists:
             let oldActive = current.active
             current.active = current.files.len
             current.files.add c.toPair(f2)
@@ -410,8 +425,10 @@ proc cycleError(c: DepContext; importer, imported: string) =
 
 proc importSingleFile(c: var DepContext; f1: string; info: NifLineInfo;
                       current: Node; isSystem: bool) =
-  let f2 = resolveImport(c.config.paths, current.files[current.active].nimFile, f1)
-  if not semos.fileExists(f2): return
+  let r = resolveImportCached(c.cache.deps, c.config.paths,
+                              current.files[current.active].nimFile, f1)
+  if not r.exists: return
+  let f2 = r.path
   let p = c.modulePair(f2)
   let existingNode = c.processedModules.getOrDefault(p.modname, -1)
   if existingNode == -1:
@@ -437,8 +454,10 @@ proc importSingleFile(c: var DepContext; f1: string; info: NifLineInfo;
       current.deps.add existingNode
 
 proc processPluginImport(c: var DepContext; f: ImportedFilename; info: NifLineInfo; current: Node) =
-  let f2 = resolveImport(c.config.paths, current.files[current.active].nimFile, f.path)
-  if not semos.fileExists(f2): return
+  let r = resolveImportCached(c.cache.deps, c.config.paths,
+                              current.files[current.active].nimFile, f.path)
+  if not r.exists: return
+  let f2 = r.path
   let p = c.modulePair(f2)
   let existingNode = c.processedModules.getOrDefault(p.modname, -1)
   if existingNode == -1:
@@ -454,8 +473,10 @@ proc processPluginImport(c: var DepContext; f: ImportedFilename; info: NifLineIn
 proc importCyclicModule(c: var DepContext; f1: string; info: NifLineInfo;
                         current: Node) =
   ## Add a cyclic import target to the current node's cycle group.
-  let f2 = resolveImport(c.config.paths, current.files[current.active].nimFile, f1)
-  if not semos.fileExists(f2): return
+  let r = resolveImportCached(c.cache.deps, c.config.paths,
+                              current.files[current.active].nimFile, f1)
+  if not r.exists: return
+  let f2 = r.path
   let p = c.modulePair(f2)
   let existing = c.processedModules.getOrDefault(p.modname, -1)
   if existing == current.id:
@@ -807,13 +828,15 @@ proc execNifler(c: var DepContext; f: FilePair) =
     return
   let preserveDocs = c.cmd == DoDoc
   let output = c.config.parsedFile(f, preserveDocs)
+  if not c.forceRebuild and not preserveDocs and output in c.cache.deps.freshParsed:
+    return
   let depsFile = c.config.depsFile(f, preserveDocs)
   var srcTime = getLastModTime(f.nimFile)
   if f.sharedParse:
     # the parser is an input as well, as the compiler is of the stdlib's sem
     # nodes (`generateSemInstructions`): a parse an older parser left relative
     # to its build's directory is made again
-    srcTime = max(srcTime, getLastModTime(c.nifler))
+    srcTime = max(srcTime, c.niflerMtime)
   if not c.forceRebuild and semos.fileExists(output) and
       semos.fileExists(f.nimFile) and getLastModTime(output) > srcTime and
       semos.fileExists(depsFile) and getLastModTime(depsFile) > srcTime:
@@ -822,6 +845,7 @@ proc execNifler(c: var DepContext; f: FilePair) =
     var flags = parserFlags(f.sharedParse)
     if preserveDocs: flags.add "--docs"
     runParser c.nifler, flags, f.nimFile, output
+    c.cache.deps.depsFiles.del depsFile
 
 proc importSystem(c: var DepContext; current: Node) =
   let p = c.toPair(stdlibFile("std/system.nim"))
@@ -841,17 +865,18 @@ proc importPluginImports(c: var DepContext; src: string; current: Node) =
   ## the same modules for the backend.
   let oldInPluginImports = c.inPluginImports
   c.inPluginImports = true # a plugin may import the module that declares it
-  for path in pluginProgramImports(src, c.config):
+  if not c.cache.pluginImports.hasKey(src):
+    c.cache.pluginImports[src] = pluginProgramImports(src, c.config)
+  for path in c.cache.pluginImports.getOrDefault(src):
     importSingleFile c, path, NoLineInfo, current, false
   c.inPluginImports = oldInPluginImports
 
-proc readDependencies(depsFile: string; files: var seq[string]; role: var SemmedRole;
+proc readDependencies(cache: DepsCache; depsFile: string; files: var seq[string]; role: var SemmedRole;
                       key: var string) =
   ## Adds the files of the `(dependency …)` tree in `depsFile` to `files`, sets
   ## `role` from its `(ismainmodule …)` entry and `key` from its
   ## `(optionkey …)` entry.
-  var buf = loadDepsFile(depsFile)
-  var n = beginRead(buf)
+  var n = loadDepsCached(cache, depsFile)
   if n.isTagLit and globalTags.tags[n.cursorTagId] == "stmts":
     n.into:
       while n.hasMore:
@@ -872,10 +897,10 @@ proc readDependencies(depsFile: string; files: var seq[string]; role: var Semmed
         else:
           skip n
 
-proc readDependencies(depsFile: string; files: var seq[string]) =
+proc readDependencies(cache: DepsCache; depsFile: string; files: var seq[string]) =
   var role = RoleIrrelevant
   var key = ""
-  readDependencies depsFile, files, role, key
+  readDependencies cache, depsFile, files, role, key
 
 proc writeDepFile(c: DepContext; depFile: string) =
   ## `--depfile`: the source files of the program, includes among them.
@@ -900,7 +925,7 @@ proc processFileDeps(c: var DepContext; p: FilePair; current: Node) =
   let depsFile = c.config.deps2File(p)
   if semos.fileExists(depsFile):
     current.semmedRecorded = true
-    readDependencies depsFile, current.fileDeps, current.semmedRole, current.semmedKey
+    readDependencies c.cache.deps, depsFile, current.fileDeps, current.semmedRole, current.semmedKey
 
 proc traverseDeps(c: var DepContext; p: FilePair; current: Node) =
   let depsFile: string
@@ -911,8 +936,7 @@ proc traverseDeps(c: var DepContext; p: FilePair; current: Node) =
   else:
     depsFile = c.config.deps2File(p)
 
-  var buf = loadDepsFile(depsFile)
-  processDeps c, beginRead(buf), current
+  processDeps c, loadDepsCached(c.cache.deps, depsFile), current
   if {SkipSystem, IsSystem} * c.moduleFlags == {} and not current.isSystem:
     importSystem c, current
 
@@ -2320,7 +2344,7 @@ proc generateFrontendBuildFile(c: DepContext; commandLineArgs: seq[string]; cmd:
         let inputs = pluginDepFile(c.pluginExe(name))
         if semos.fileExists(inputs):
           var files: seq[string] = @[]
-          readDependencies inputs, files
+          readDependencies c.cache.deps, inputs, files
           for f in files:
             if semos.fileExists(f):
               b.withTree "input":
@@ -2543,11 +2567,12 @@ proc checkStdImports(c: DepContext) =
           quit "stdlib module " & v.files[0].nimFile & " imports " &
                w.files[0].nimFile & ", which is not part of the toolchain"
 
-proc initDepContext(config: sink NifConfig; project: string; isFinal, forceRebuild: bool; moduleFlags: set[ModuleFlag]; cmd: Command): DepContext =
+proc initDepContext(config: sink NifConfig; project: string; isFinal, forceRebuild: bool; moduleFlags: set[ModuleFlag]; cmd: Command; cache: DriverCache): DepContext =
   # `--docs` is nifler's alone: it attaches `##` comments the way Nim's parser
   # does, and nifler2 has no such mode
   let nifler = if cmd == DoDoc: findTool("nifler") else: parserTool()
-  result = DepContext(nifler: nifler, config: config, rootNode: nil,
+  result = DepContext(nifler: nifler, niflerMtime: getLastModTime(nifler),
+    config: config, rootNode: nil, cache: cache,
     forceRebuild: forceRebuild, moduleFlags: moduleFlags, nimsem: findTool("nimsem"),
     cmd: cmd, isGeneratingFinal: isFinal)
   var p = result.modulePair(project)
@@ -2560,7 +2585,7 @@ proc initDepContext(config: sink NifConfig; project: string; isFinal, forceRebui
   result.nodes.add root
   result.processedModules[p.modname] = 0
   if not isFinal and cmd != DoDoc and not forceRebuild:
-    preparse result.config, nifler, project, {SkipSystem, IsSystem} * moduleFlags == {}
+    preparse result.config, nifler, project, {SkipSystem, IsSystem} * moduleFlags == {}, cache.deps
   traverseDeps result, p, root
   checkStdImports result
   if not isFinal:
@@ -2807,7 +2832,8 @@ proc buildGraph*(config: sink NifConfig; project: string;
     config.stdcachePath = stdCacheDir(config, moduleFlags)
   if config.stdcachePath.len > 0:
     onRaiseQuit createDir(path(config.stdcachePath))
-  var c = initDepContext(config, project, false, forceRebuild, moduleFlags, cmd)
+  let driverCache = newDriverCache()
+  var c = initDepContext(config, project, false, forceRebuild, moduleFlags, cmd, driverCache)
   if c.config.depFile.len > 0:
     writeDepFile c, c.config.depFile
   # found in the runtime's nifler deps, which the later phases do not read
@@ -2854,7 +2880,8 @@ proc buildGraph*(config: sink NifConfig; project: string;
   exec nifmakeCommand & progArg(flags, 0, frontHi) & quoteShell(buildFilename)
 
   if cmd == DoDoc:
-    c = initDepContext(config, project, true, forceRebuild, moduleFlags, cmd)
+    if forceRebuild: driverCache.deps.depsFiles.clear()
+    c = initDepContext(config, project, true, forceRebuild, moduleFlags, cmd, driverCache)
     let docCacheDir = c.config.nifcachePath / "docs"
     let docOut = docOutDir(c.config)
     let projectRoot = toUnixPath(absoluteParentDir(c.rootNode.files[0].nimFile))
@@ -2877,7 +2904,8 @@ proc buildGraph*(config: sink NifConfig; project: string;
     # Parse `.s.deps.nif`.
     # It is generated by nimsem and doesn't contains modules imported under `when false:`.
     # https://github.com/nim-lang/nimony/issues/985
-    c = initDepContext(config, project, true, forceRebuild, moduleFlags, cmd)
+    if forceRebuild: driverCache.deps.depsFiles.clear()
+    c = initDepContext(config, project, true, forceRebuild, moduleFlags, cmd, driverCache)
     let backend = c.config.nifcachePath / c.config.backendDirName(c.rootNode.files[0])
     onRaiseQuit createDir(path(backend))
     onRaiseQuit createDir(path(sharedObjDir(c.config)))
@@ -2909,7 +2937,8 @@ proc buildGraph*(config: sink NifConfig; project: string;
     # of that comes from hexer (e.g. a type without `=dup`/`=copy` that is
     # copied). Hexer needs only the frontend's output; lengc, the C compiler
     # and the linker are not run.
-    c = initDepContext(config, project, true, forceRebuild, moduleFlags, cmd)
+    if forceRebuild: driverCache.deps.depsFiles.clear()
+    c = initDepContext(config, project, true, forceRebuild, moduleFlags, cmd, driverCache)
     onRaiseQuit createDir(path(c.config.nifcachePath / c.config.backendDirName(c.rootNode.files[0])))
     let buildCheckFilename = generateCheckBuildFile(c)
     exec nifmakeCommand & progArg(flags, 51, 100) & quoteShell(buildCheckFilename)

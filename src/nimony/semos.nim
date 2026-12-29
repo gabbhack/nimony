@@ -6,6 +6,9 @@
 
 ## Path handling and `exec` like features as `sem.nim` needs it.
 
+when defined(nimony):
+  {.feature: "assumeSync".}  # compiler-internal path caches; single threaded
+
 from std / strutils import multiReplace, startsWith, split, strip
 from std / algorithm import sort
 import std / [tables, sets, os, envvars, syncio, formatfloat, assertions, dirs, paths, times]
@@ -28,11 +31,33 @@ import nimony_model, symtabs, builtintypes, decls, asthelpers,
 
 import ".." / gear2 / modnames
 
+var
+  cachedNimonyDir: string
+  cachedStdlibDir: string
+  cachedSrcDir: string
+  cachedSrcLibDir: string
+  cachedPluginLibDir: string
+  cachedCwd: string
+  cachedCwdHash: string
+  cachedToolchain = initTable[string, bool]()
+  cachedToolchainSuffix = initTable[string, string]()
+
+proc currentDirCached(): string =
+  if cachedCwd.len == 0:
+    cachedCwd = onRaiseQuit(os.getCurrentDir())
+  result = cachedCwd
+
+proc cwdHash(): string =
+  if cachedCwdHash.len == 0:
+    cachedCwdHash = uhashBase36(currentDirCached())
+  result = cachedCwdHash
+
 proc nimonyDir(): string =
   ## The project root for stdlib resolution. `bin*` (not just `bin`) is
   ## matched so the boot bootstrap can stage toolchains under sibling
   ## directories like `bin0`, `bin1`, `bin2` and still find `lib/` next to
   ## them.
+  if cachedNimonyDir.len > 0: return cachedNimonyDir
   var appDir = getAppDir()
   # `getAppDir` follows the executable on Linux and is absolute there, but it
   # can stay relative on macOS and Windows. Normalize it before comparing
@@ -41,7 +66,7 @@ proc nimonyDir(): string =
   # regular program import.
   if not appDir.isAbsolute:
     try:
-      appDir = normalizedPath(os.getCurrentDir() / appDir)
+      appDir = normalizedPath(currentDirCached() / appDir)
     except:
       discard
   appDir = normalizedPath(appDir)
@@ -50,13 +75,28 @@ proc nimonyDir(): string =
     result = head
   else:
     result = appDir
+  cachedNimonyDir = result
+
+proc srcDir(): string =
+  if cachedSrcDir.len == 0:
+    cachedSrcDir = nimonyDir() / "src"
+  result = cachedSrcDir
+
+proc srcLibDir(): string =
+  if cachedSrcLibDir.len == 0:
+    cachedSrcLibDir = srcDir() / "lib"
+  result = cachedSrcLibDir
 
 proc pluginLibDir(): string =
   ## Where the plugin API (`plugins.nim`) lives.
-  nimonyDir() / "src" / "nimony" / "lib"
+  if cachedPluginLibDir.len == 0:
+    cachedPluginLibDir = srcDir() / "nimony" / "lib"
+  result = cachedPluginLibDir
 
 proc stdlibDir*(): string =
-  result = nimonyDir() / "lib"
+  if cachedStdlibDir.len == 0:
+    cachedStdlibDir = nimonyDir() / "lib"
+  result = cachedStdlibDir
 
 proc isToolchainFile*(f: string): bool =
   ## `f` belongs to the toolchain, the stdlib or the compiler, whose modules
@@ -64,16 +104,19 @@ proc isToolchainFile*(f: string): bool =
   ## plugin API): in a build graph it is a stdlib module, whose artifacts live
   ## in the stdlib cache that builds with the same options share
   ## (`deps.stdCacheDir`).
+  if cachedToolchain.hasKey(f):
+    return cachedToolchain.getOrDefault(f)
   var a = f
   try:
-    a = normalizedPath(absolutePath(f))
+    a = normalizedPath(if f.isAbsolute: f else: currentDirCached() / f)
   except:
     discard
   template under(d: string): bool =
     a.len > d.len and a.startsWith(d) and a[d.len] in {DirSep, AltSep}
   let lib = stdlibDir()
-  let src = nimonyDir() / "src"
+  let src = srcDir()
   result = under(lib) or under(src)
+  cachedToolchain[f] = result
 
 proc moduleSuffix*(f: string; config: NifConfig): string =
   ## The module name of the source file `f`. A toolchain file's is the same in
@@ -85,8 +128,10 @@ proc moduleSuffix*(f: string; config: NifConfig): string =
   ## the parser modules `std/macros` imports otherwise, and the next build
   ## started elsewhere could not compile a macro.
   if isToolchainFile(f):
-    let src = nimonyDir() / "src"
-    result = modnames.moduleSuffix(f, [stdlibDir(), src / "lib", src])
+    result = cachedToolchainSuffix.getOrDefault(f)
+    if result.len == 0:
+      result = modnames.moduleSuffix(f, [stdlibDir(), srcLibDir(), srcDir()])
+      cachedToolchainSuffix[f] = result
   else:
     result = modnames.moduleSuffix(f, config.paths)
 
@@ -114,7 +159,7 @@ proc parsedPath*(dir, modname: string; shared: bool; ext = ".p.nif"): string =
   ## own. A module's name ends at the first dot (`splitModulePath`), so both
   ## make the same `.s.nif`.
   result = dir / modname
-  if not shared: result.add "." & uhashBase36(onRaiseQuit(os.getCurrentDir()))
+  if not shared: result.add "." & cwdHash()
   result.add ext
 
 proc pluginExePath*(config: NifConfig; src: string): string =
@@ -646,7 +691,7 @@ proc resolvedImports(nimFile: string; config: NifConfig;
             if kind != ImportS:
               while x.hasMore: skip x # the imported/excluded names
       skip n
-  let pluginDir = normalizedPath(pluginLibDir())
+  let pluginDir = pluginLibDir()
   for f in files:
     let path = toAbsolutePath(resolveImport(config.paths, nimFile, f.path))
     if fileExists(path) and cmpPaths(path.parentDir, pluginDir) != 0:
@@ -733,7 +778,7 @@ proc pluginCompileCmd(config: NifConfig; cacheDir: string): string =
   # 3-4s of CPU a plugin, arkham makes it under one.
   let nimonyExe = findTool("nimony")
   let pluginDir = pluginLibDir()
-  let srcLibPath = nimonyDir() / "src" / "lib"
+  let srcLibPath = srcLibDir()
   result = quoteShell(nimonyExe) & hostBuildArgs() &
     " --nimcache:" & quoteShell(cacheDir) &
     " --silentmake" &
