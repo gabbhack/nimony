@@ -393,25 +393,25 @@ proc objConstrType(c: var GeneratedCode; n: var Cursor) =
 proc suffixToType(c: var GeneratedCode; suffix: Cursor) =
   case c.m.pool.strings[suffix.litId]
   of "i64":
-    c.add "NI64"
+    c.add NI64Tok
   of "i32":
-    c.add "NI32"
+    c.add NI32Tok
   of "i16":
-    c.add "NI16"
+    c.add NI16Tok
   of "i8":
-    c.add "NI8"
+    c.add NI8Tok
   of "u64":
-    c.add "NU64"
+    c.add NU64Tok
   of "u32":
-    c.add "NU32"
+    c.add NU32Tok
   of "u16":
-    c.add "NU16"
+    c.add NU16Tok
   of "u8":
-    c.add "NU8"
+    c.add NU8Tok
   of "f64":
-    c.add "NF64"
+    c.add NF64Tok
   of "f32":
-    c.add "NF32"
+    c.add NF32Tok
   else:
     # TODO: f128?
     quit "unsupported suffix"

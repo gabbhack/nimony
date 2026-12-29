@@ -84,6 +84,21 @@ type
     ThreadVarToken = "NIM_THREADVAR "
     AnonStruct = "struct "
     AnonUnion = "union "
+    VoidTok = "void"
+    NITok = "NI"
+    NI8Tok = "NI8"
+    NI16Tok = "NI16"
+    NI32Tok = "NI32"
+    NI64Tok = "NI64"
+    NUTok = "NU"
+    NU8Tok = "NU8"
+    NU16Tok = "NU16"
+    NU32Tok = "NU32"
+    NU64Tok = "NU64"
+    NF32Tok = "NF32"
+    NF64Tok = "NF64"
+    NB8Tok = "NB8"
+    NC8Tok = "NC8"
 
 # nifcore compatibility shims: the nifcursors world had a global `pool` and
 # packed line info; here a StrLit carries its StrId in its own buffer's pool,
@@ -126,6 +141,7 @@ type
     init: seq[Token]
     fileIds: PackedSet[FileId]
     tokens: BiTable[Token, string]
+    symTokens: Table[SymId, Token]
     headerFile: seq[Token]
     generatedTypes: HashSet[SymId]
     requestedSyms: HashSet[SymId]
@@ -144,6 +160,9 @@ proc initGeneratedCode*(m: sink MainModule, flags: set[GenFlag]; bits: int): Gen
 func add*(c: var GeneratedCode; t: PredefinedToken) {.inline.} =
   c.code.add Token(t)
 
+func add*(c: var GeneratedCode; t: Token) {.inline.} =
+  c.code.add t
+
 proc add*(c: var GeneratedCode; s: string) {.inline.} =
   c.code.add c.tokens.getOrIncl(s)
 
@@ -151,8 +170,39 @@ type
   CppFile = object
     buf: string  # write to buffer, then to the file at the end
 
-func write(f: var CppFile; s: string) = f.buf.add s
-func write(f: var CppFile; c: char) = f.buf.add c
+func write(f: var CppFile; s: string) {.inline.} = f.buf.add s
+func write(f: var CppFile; c: char) {.inline.} = f.buf.add c
+
+const
+  NewlineIndents: array[17, string] = [
+    "\n",
+    "\n  ",
+    "\n    ",
+    "\n      ",
+    "\n        ",
+    "\n          ",
+    "\n            ",
+    "\n              ",
+    "\n                ",
+    "\n                  ",
+    "\n                    ",
+    "\n                      ",
+    "\n                        ",
+    "\n                          ",
+    "\n                            ",
+    "\n                              ",
+    "\n                                ",
+  ]
+
+func writeNewlineIndent(f: var CppFile; indent: int) {.inline.} =
+  if indent <= 0:
+    f.buf.add '\n'
+  elif indent <= high(NewlineIndents):
+    f.buf.add NewlineIndents[indent]
+  else:
+    f.buf.add NewlineIndents[high(NewlineIndents)]
+    for _ in 1 .. (indent - high(NewlineIndents)) * 2:
+      f.buf.add ' '
 
 func writeTokenSeq(f: var CppFile; s: seq[Token]; c: GeneratedCode) =
   var indent = 0
@@ -161,29 +211,25 @@ func writeTokenSeq(f: var CppFile; s: seq[Token]; c: GeneratedCode) =
     case x
     of Token(CurlyLe):
       inc indent
-      write f, c.tokens[x]
-      write f, "\n"
-      for i in 1..indent*2: write f, ' '
+      f.buf.add '{'
+      writeNewlineIndent(f, indent)
     of Token(CurlyRi):
       dec indent
-      write f, c.tokens[x]
+      f.buf.add '}'
       if i+1 < s.len and s[i+1] == Token(CurlyRi):
         discard
       else:
-        write f, "\n"
-        for i in 1..indent*2: write f, ' '
+        writeNewlineIndent(f, indent)
     of Token(Semicolon):
-      write f, c.tokens[x]
+      f.buf.add ';'
       if i+1 < s.len and s[i+1] == Token(CurlyRi):
         discard "no newline before }"
       else:
-        write f, "\n"
-        for i in 1..indent*2: write f, ' '
+        writeNewlineIndent(f, indent)
     of Token(NewLine):
-      write f, c.tokens[x]
-      for i in 1..indent*2: write f, ' '
+      writeNewlineIndent(f, indent)
     else:
-      write f, c.tokens[x]
+      f.buf.add c.tokens[x]
 
 proc render(m: MainModule; n: Cursor): string =
   var buf = createTokenBuf(8, m.pool, m.tags)
@@ -655,7 +701,7 @@ proc overflowDeclTokens(c: var GeneratedCode): seq[Token] =
   ## callee: the destination is always a field of `c` itself, and passing it as
   ## a separate `var seq` parameter next to `c` aliases the two.
   result = @[
-    c.tokens.getOrIncl("NB8"),
+    Token(NB8Tok),
     Token(Space),
     Token(OvfToken),
     Token(AsgnOpr),
@@ -890,7 +936,9 @@ proc generateCode*(s: var State, inp, outp: string; flags: set[GenFlag]) =
   generateTypes(c, co)
   let typeDecls = move c.code
 
-  var f = CppFile()
+  let totalTokens = c.includes.len + typeDecls.len + c.protos.len +
+                    c.data.len + realCode.len + c.init.len
+  var f = CppFile(buf: newStringOfCap(Prelude.len + 128 + totalTokens * 8))
   f.write "#define NIM_INTBITS " & $s.bits & "\n"
   f.write Prelude
   if gfMainModule in c.flags:

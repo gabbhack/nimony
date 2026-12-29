@@ -407,7 +407,7 @@ proc processFile*(input, output: string; verify = false;
   #    NIF text and re-parse it into the context's pools: on `sem.nim` that
   #    round trip was 9.7 % of the whole run.
   var src = parseModule(input)
-  var typeCtx = load(input, src.pool, src.tags)
+  var typeCtx = loadFromBuf(input, src)
   # 2. Memory-loop idioms, before anything can reshape the loops they match
   #    (see `recognizeMemLoopsInBody`).
   if target.mem.intrinsics and passOn("memidioms") and passOn("memloops"):

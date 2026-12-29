@@ -230,9 +230,9 @@ proc registerProcDecl*(c: var MainModule; decl: Cursor) =
   var n = decl
   processToplevelDecl(c, n, ProcY, 3)
 
-proc detectToplevelDecls(c: var MainModule) =
-  var n = cursorAt(c.src, 0)
-  if n.kind != TagLit: return
+proc detectToplevelDecls(c: var MainModule; start: Cursor) =
+  var n = start
+  if not n.hasMore or n.kind != TagLit: return
   # the src buffer starts with a (stmts …) wrapper; walk its children.
   n.into:
     while n.hasMore:
@@ -329,35 +329,17 @@ proc densify(dest: var TokenBuf; n: var Cursor; cur: var NifLineInfo;
 proc load*(filename: string; pool: Pool = nil; tags: TagPool = nil): MainModule =
   ## Load the main module, sniffing the file header for the actual format:
   ## filenames stay `.nif` throughout the pipeline, the content decides.
-  ## Text is parsed with a canonical Leng tag pool so interned TagIds equal the
-  ## master ordinals that `stmtKind`/`typeKind`/`symKind` decode against; a
-  ## `.bif` is loaded zero-copy with its own fresh pools (the bif invariant)
-  ## and translated to the canonical pools during the densify copy below.
+  ## Text is parsed directly with dense line info and a canonical Leng tag pool
+  ## so interned TagIds equal the master ordinals that `stmtKind`/`typeKind`/
+  ## `symKind` decode against; a `.bif` is loaded zero-copy with its own fresh
+  ## pools (the bif invariant) and translated to the canonical pools during the
+  ## densify copy below.
   ##
   ## `pool`/`tags`: intern into these instead of fresh ones, so the module's
   ## SymIds line up with buffers the caller already holds (shoggoth optimizes a
   ## buffer the inter-module inliner produced in nifpools' global pools). `tags`
   ## must be seeded by master ordinal, as `createLengTagPool` does.
   let fromBif = isBifFile(filename)
-  var raw = default(TokenBuf)
-  if fromBif:
-    var bm = bif.load(filename)  # mmap; the index is not needed here, we rescan
-    raw = ensureMove bm.buf
-  else:
-    var r = rd.open(filename)
-    case rd.processDirectives(r)
-    of rd.Success: discard
-    of rd.WrongHeader: quit "nif files must start with Version directive"
-    of rd.WrongMeta: quit "the format of meta information is wrong!"
-    let nodeCount = rd.fileSize(r) div 7
-    raw = createTokenBuf(nodeCount, pool,
-                         if tags != nil: tags else: createLengTagPool())
-    nifcoreparse.parse(r, raw)
-    rd.close(r)
-  # Densify line info so `info(n)` is valid at every node (see `densify`). The
-  # densified buffer shares `raw`'s pool/tags in the text case; in the bif case
-  # it gets its own canonical pools and `DensifyRemap` translates the raw ids
-  # (tags, line-info FileIds) — strings/symbols re-intern by value anyway.
   # `config` is a not-nil ref, so it has no default value and the constructor
   # owes it one: `codegen.generateCode` overwrites it with the driver's config
   # (`m.config = s.config`) before anything reads a field off it.
@@ -365,16 +347,40 @@ proc load*(filename: string; pool: Pool = nil; tags: TagPool = nil): MainModule 
                       filename: filename,
                       config: ConfigRef(),
                       prog: NifProgram(scheme: splitModulePath(filename)))
-  var remap = default(DensifyRemap)
   if fromBif:
+    var bm = bif.load(filename)  # mmap; the index is not needed here, we rescan
+    var raw = ensureMove bm.buf
     result.src = createTokenBuf(raw.len, pool,
                                 if tags != nil: tags else: createLengTagPool())
-    remap = buildDensifyRemap(result.src, raw)
+    let remap = buildDensifyRemap(result.src, raw)
+    var rc = beginRead(raw)
+    var curInfo = NoNifLineInfo
+    densify(result.src, rc, curInfo, remap)
   else:
-    result.src = createTokenBuf(raw.len, raw.pool, raw.tags)
-  var rc = beginRead(raw)
-  var curInfo = NoNifLineInfo
-  densify(result.src, rc, curInfo, remap)
+    var r = rd.open(filename)
+    case rd.processDirectives(r)
+    of rd.Success: discard
+    of rd.WrongHeader: quit "nif files must start with Version directive"
+    of rd.WrongMeta: quit "the format of meta information is wrong!"
+    let nodeCount = max(rd.fileSize(r) div 5, 16)
+    result.src = createTokenBuf(nodeCount, pool,
+                                if tags != nil: tags else: createLengTagPool())
+    nifcoreparse.parse(r, result.src, denseLineInfo = true)
+    rd.close(r)
   result.pool = result.src.pool
   result.tags = result.src.tags
-  detectToplevelDecls(result)
+  if result.src.len > 0:
+    detectToplevelDecls(result, cursorAt(result.src, 0))
+
+proc loadFromBuf*(filename: string; src: var TokenBuf): MainModule =
+  ## Build a `MainModule` type context over an already-parsed `TokenBuf`,
+  ## sharing its pools and pinning its token storage via the registered
+  ## declaration cursors without re-parsing from disk.
+  result = MainModule(current: TypeScope(locals: initTable[SymId, Cursor]()),
+                      filename: filename,
+                      config: ConfigRef(),
+                      pool: src.pool,
+                      tags: src.tags,
+                      prog: NifProgram(scheme: splitModulePath(filename)))
+  if src.len > 0:
+    detectToplevelDecls(result, beginRead(src))

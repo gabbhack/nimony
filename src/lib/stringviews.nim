@@ -21,36 +21,9 @@ template `[]`*(s: StringView; i: int): char = s.p[i]
 when not defined(nimony):
   {.pragma: untyped.}
 
-template eqImpl() {.untyped.} =
-  if a.len == b.len:
-    for i in 0..<a.len:
-      if a[i] != b[i]: return false
-    result = true
-  else:
-    result = false
-
-func `==`*(a, b: StringView): bool = eqImpl()
-func `==`*(a: StringView; b: string): bool = eqImpl()
-
-func startsWith*(s: StringView; prefix: string): bool =
-  let prefixLen = prefix.len
-  let sLen = s.len
-  var i = 0
-  while true:
-    if i >= prefixLen: return true
-    if i >= sLen or s[i] != prefix[i]: return false
-    inc(i)
-  return false
-
-func add*(s: var string; b: StringView) =
-  let l = s.len
-  s.setLen l + b.len
-  for i in 0..<b.len:
-    s[l+i] = b[i]
-
 when not defined(nimony):
   when not declared(readRawData):
-    proc readRawData*(s: string): ptr UncheckedArray[char] {.inline.} =
+    func readRawData*(s: string): ptr UncheckedArray[char] {.inline.} =
       if s.len == 0:
         nil
       else:
@@ -67,6 +40,36 @@ when not defined(nimony):
   when not declared(endStore):
     proc endStore*(s: var string) {.inline.} =
       discard
+
+func `==`*(a, b: StringView): bool =
+  if a.len == b.len:
+    if a.len == 0: true
+    else: cmpMem(a.p, b.p, a.len) == 0
+  else:
+    false
+
+func `==`*(a: StringView; b: string): bool =
+  if a.len == b.len:
+    if a.len == 0: true
+    else: cmpMem(a.p, b.readRawData, a.len) == 0
+  else:
+    false
+
+func startsWith*(s: StringView; prefix: string): bool =
+  let prefixLen = prefix.len
+  let sLen = s.len
+  var i = 0
+  while true:
+    if i >= prefixLen: return true
+    if i >= sLen or s[i] != prefix[i]: return false
+    inc(i)
+  return false
+
+func add*(s: var string; b: StringView) =
+  let l = s.len
+  s.setLen l + b.len
+  for i in 0..<b.len:
+    s[l+i] = b[i]
 
 func `$`*(s: StringView): string =
   result = newString(s.len)
