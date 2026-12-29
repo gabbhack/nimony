@@ -2056,24 +2056,46 @@ proc generateFinalBuildFile(c: DepContext; commandLineArgsLengc: seq[string]; pa
         var lengcInput: string
         if useOptimizer:
           let optimized = c.config.optimizedFile(v.files[0], backend)
+          let optDepsFile = optimized & ".deps"
           b.withTree "do":
             b.addIdent "optimize"
             b.withTree "input":
               b.addStrLit c.config.lengcFile(v.files[0], backend)
-            # Shoggoth's inter-module inliner and its function summaries read
-            # the other modules' pre-optimization `.c.nif` -- any proc body,
-            # not just their interface -- so all of those are this node's
-            # inputs: for ordering, since nifmake starts a node as soon as its
-            # own inputs are done, and for FRESHNESS, since without the edge a
-            # changed callee body leaves this node's output untouched and the
-            # splice inside it stale (nim-lang/nimony#1897).
-            b.withTree "inputsof":
+            # Order after all `dceEmit` nodes (cold builds / newly-referenced
+            # foreign modules), while keying staleness strictly on this
+            # module's own `.c.nif` plus the foreign `.c.nif`s the previous
+            # `shoggoth opt` run actually opened (recorded in `optDepsFile`).
+            b.withTree "orderof":
               b.addIdent "dceEmit"
               b.addStrLit ".c.nif"
+            if vfsExists(optDepsFile):
+              let raw = vfsRead(optDepsFile)
+              var allPresent = true
+              var deps: seq[string] = @[]
+              for line in splitLines(raw):
+                if line.len > 0:
+                  if vfsExists(line):
+                    deps.add line
+                  else:
+                    allPresent = false
+                    break
+              if allPresent:
+                for dep in deps:
+                  b.withTree "input":
+                    b.addStrLit dep
+              else:
+                # A previously-opened foreign `.c.nif` vanished: fall back to
+                # the whole phase so this module re-optimizes and refreshes its
+                # depfile.
+                b.withTree "inputsof":
+                  b.addIdent "dceEmit"
+                  b.addStrLit ".c.nif"
             b.withTree "output":
               b.addStrLit optimized
             b.withTree "output":
               b.addStrLit lengInterfaceFile(optimized)
+            b.withTree "output":
+              b.addStrLit optDepsFile
           lengcInput = optimized
         else:
           lengcInput = c.config.lengcFile(v.files[0], backend)
