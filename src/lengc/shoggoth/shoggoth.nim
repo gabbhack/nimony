@@ -27,7 +27,10 @@
 ##   shoggoth pat [--from:NIF] [--keep] [--shoggoth] <file.nim> [<substr>]
 ##       pattern-by-example: compile a .nim with nimony and print its NIFC procs.
 
-import std / [os, strutils, syncio, dirs, paths, parseopt, assertions]
+when defined(nimony):
+  {.feature: "assumeSync".}  # single-threaded optimizer driver; wraps vfs relay
+
+import std / [os, strutils, syncio, dirs, paths, parseopt, assertions, sets, algorithm]
 import ".." / ".." / nimony / [langmodes, nifconfig]
 from ".." / ".." / nimony / programs import prog
 import ".." / ".." / hexer / hexer
@@ -166,8 +169,34 @@ proc hexerMain() =
     else:
       writeHelp()
 
+var
+  prevOpenMmap: proc (path: string): VfsBlob {.nimcall.} = openMmapRelay
+  optReadFiles = initHashSet[string]()
+
+proc recordOptOpen(path: string): VfsBlob {.nimcall.} =
+  if path.endsWith(".c.nif"):
+    optReadFiles.incl path
+  prevOpenMmap(path)
+
 proc runOne(input, output: string; verify, stats: bool; target: Target) =
+  let trackDeps = output.endsWith(".oc.nif")
+  if trackDeps:
+    optReadFiles.clear()
+    prevOpenMmap = openMmapRelay
+    openMmapRelay = recordOptOpen
   let st = processFile(input, output, verify, target)
+  if trackDeps:
+    openMmapRelay = prevOpenMmap
+    var deps: seq[string] = @[]
+    for f in optReadFiles:
+      if f != input:
+        deps.add f
+    sort deps
+    var content = ""
+    for f in deps:
+      content.add f
+      content.add '\n'
+    vfsWriteIfChanged(output & ".deps", content)
   if stats:
     var parts: seq[string] = @[]
     if st.intermodChanged > 0: parts.add "inliner=" & $st.intermodChanged

@@ -6,6 +6,9 @@
 
 ## Path handling and `exec` like features as `sem.nim` needs it.
 
+when defined(nimony):
+  {.feature: "assumeSync".}  # compiler-internal path caches; single threaded
+
 from std / strutils import multiReplace, startsWith, split, strip
 from std / algorithm import sort
 import std / [tables, sets, os, envvars, syncio, formatfloat, assertions, dirs, paths, times]
@@ -28,11 +31,33 @@ import nimony_model, symtabs, builtintypes, decls, asthelpers,
 
 import ".." / gear2 / modnames
 
+var
+  cachedNimonyDir: string
+  cachedStdlibDir: string
+  cachedSrcDir: string
+  cachedSrcLibDir: string
+  cachedPluginLibDir: string
+  cachedCwd: string
+  cachedCwdHash: string
+  cachedToolchain = initTable[string, bool]()
+  cachedToolchainSuffix = initTable[string, string]()
+
+proc currentDirCached(): string =
+  if cachedCwd.len == 0:
+    cachedCwd = onRaiseQuit(os.getCurrentDir())
+  result = cachedCwd
+
+proc cwdHash(): string =
+  if cachedCwdHash.len == 0:
+    cachedCwdHash = uhashBase36(currentDirCached())
+  result = cachedCwdHash
+
 proc nimonyDir(): string =
   ## The project root for stdlib resolution. `bin*` (not just `bin`) is
   ## matched so the boot bootstrap can stage toolchains under sibling
   ## directories like `bin0`, `bin1`, `bin2` and still find `lib/` next to
   ## them.
+  if cachedNimonyDir.len > 0: return cachedNimonyDir
   var appDir = getAppDir()
   # `getAppDir` follows the executable on Linux and is absolute there, but it
   # can stay relative on macOS and Windows. Normalize it before comparing
@@ -41,7 +66,7 @@ proc nimonyDir(): string =
   # regular program import.
   if not appDir.isAbsolute:
     try:
-      appDir = normalizedPath(os.getCurrentDir() / appDir)
+      appDir = normalizedPath(currentDirCached() / appDir)
     except:
       discard
   appDir = normalizedPath(appDir)
@@ -50,13 +75,28 @@ proc nimonyDir(): string =
     result = head
   else:
     result = appDir
+  cachedNimonyDir = result
+
+proc srcDir(): string =
+  if cachedSrcDir.len == 0:
+    cachedSrcDir = nimonyDir() / "src"
+  result = cachedSrcDir
+
+proc srcLibDir(): string =
+  if cachedSrcLibDir.len == 0:
+    cachedSrcLibDir = srcDir() / "lib"
+  result = cachedSrcLibDir
 
 proc pluginLibDir(): string =
   ## Where the plugin API (`plugins.nim`) lives.
-  nimonyDir() / "src" / "nimony" / "lib"
+  if cachedPluginLibDir.len == 0:
+    cachedPluginLibDir = srcDir() / "nimony" / "lib"
+  result = cachedPluginLibDir
 
 proc stdlibDir*(): string =
-  result = nimonyDir() / "lib"
+  if cachedStdlibDir.len == 0:
+    cachedStdlibDir = nimonyDir() / "lib"
+  result = cachedStdlibDir
 
 proc isToolchainFile*(f: string): bool =
   ## `f` belongs to the toolchain, the stdlib or the compiler, whose modules
@@ -64,16 +104,19 @@ proc isToolchainFile*(f: string): bool =
   ## plugin API): in a build graph it is a stdlib module, whose artifacts live
   ## in the stdlib cache that builds with the same options share
   ## (`deps.stdCacheDir`).
+  if cachedToolchain.hasKey(f):
+    return cachedToolchain.getOrDefault(f)
   var a = f
   try:
-    a = normalizedPath(absolutePath(f))
+    a = normalizedPath(if f.isAbsolute: f else: currentDirCached() / f)
   except:
     discard
   template under(d: string): bool =
     a.len > d.len and a.startsWith(d) and a[d.len] in {DirSep, AltSep}
   let lib = stdlibDir()
-  let src = nimonyDir() / "src"
+  let src = srcDir()
   result = under(lib) or under(src)
+  cachedToolchain[f] = result
 
 proc moduleSuffix*(f: string; config: NifConfig): string =
   ## The module name of the source file `f`. A toolchain file's is the same in
@@ -85,8 +128,10 @@ proc moduleSuffix*(f: string; config: NifConfig): string =
   ## the parser modules `std/macros` imports otherwise, and the next build
   ## started elsewhere could not compile a macro.
   if isToolchainFile(f):
-    let src = nimonyDir() / "src"
-    result = modnames.moduleSuffix(f, [stdlibDir(), src / "lib", src])
+    result = cachedToolchainSuffix.getOrDefault(f)
+    if result.len == 0:
+      result = modnames.moduleSuffix(f, [stdlibDir(), srcLibDir(), srcDir()])
+      cachedToolchainSuffix[f] = result
   else:
     result = modnames.moduleSuffix(f, config.paths)
 
@@ -114,7 +159,7 @@ proc parsedPath*(dir, modname: string; shared: bool; ext = ".p.nif"): string =
   ## own. A module's name ends at the first dot (`splitModulePath`), so both
   ## make the same `.s.nif`.
   result = dir / modname
-  if not shared: result.add "." & uhashBase36(onRaiseQuit(os.getCurrentDir()))
+  if not shared: result.add "." & cwdHash()
   result.add ext
 
 proc pluginExePath*(config: NifConfig; src: string): string =
@@ -646,7 +691,7 @@ proc resolvedImports(nimFile: string; config: NifConfig;
             if kind != ImportS:
               while x.hasMore: skip x # the imported/excluded names
       skip n
-  let pluginDir = normalizedPath(pluginLibDir())
+  let pluginDir = pluginLibDir()
   for f in files:
     let path = toAbsolutePath(resolveImport(config.paths, nimFile, f.path))
     if fileExists(path) and cmpPaths(path.parentDir, pluginDir) != 0:
@@ -733,7 +778,7 @@ proc pluginCompileCmd(config: NifConfig; cacheDir: string): string =
   # 3-4s of CPU a plugin, arkham makes it under one.
   let nimonyExe = findTool("nimony")
   let pluginDir = pluginLibDir()
-  let srcLibPath = nimonyDir() / "src" / "lib"
+  let srcLibPath = srcLibDir()
   result = quoteShell(nimonyExe) & hostBuildArgs() &
     " --nimcache:" & quoteShell(cacheDir) &
     " --silentmake" &
@@ -755,22 +800,21 @@ proc pluginCompileCmd(config: NifConfig; cacheDir: string): string =
       result.add " -d:"
       result.add d
   result.add stdcacheArg(config.stdcacheRoot)
-  # A job cap chosen for a small machine must hold inside the sub-compile too.
-  if config.parallelBuild > 0:
-    result.add " --parallelBuild:"
-    result.add $config.parallelBuild
+  # Bound nested parallelism: the outer `nifmake` already runs multiple
+  # `pluginbuild` nodes concurrently, so letting each sub-compile fan out to
+  # every core oversubscribes the machine. Still respect a smaller explicit
+  # `--parallelBuild`.
+  const MaxPluginParallel = 4
+  let subJobs = if config.parallelBuild > 0: min(config.parallelBuild, MaxPluginParallel)
+                else: MaxPluginParallel
+  result.add " --parallelBuild:"
+  result.add $subJobs
 
-proc runValidatorOnPlugin(config: NifConfig; nf, checkCache: string) =
-  ## Run the plugin validator on `nf` before compiling it. Skipped when
-  ## --novalidate was passed or when the validator binary is not available
-  ## (a fresh clone before `hastur build validator` has run).
-  ##
-  ## The validator reads the *semchecked* module, so the plugin is first
-  ## semchecked into a scratch cache of its own -- `check`, so the sub-compile
-  ## stops after sem and never reaches code generation.
-  ##
-  ## A failing sem run is not reported here. It means the plugin does not
-  ## compile, and the build that follows says so with the real diagnostics.
+proc runValidatorOnPlugin(config: NifConfig; nf, cacheDir, staging: string) =
+  ## Run the plugin validator on `nf` against the `.s.nif` already produced in
+  ## `cacheDir` by the plugin compile, before `staging` is moved into place.
+  ## Skipped when `--novalidate` was passed or when the validator binary is not
+  ## available (a fresh clone before `hastur build validator` has run).
   if config.noValidate: return
   let v = findTool("validator")
   if not os.fileExists(v):
@@ -778,19 +822,17 @@ proc runValidatorOnPlugin(config: NifConfig; nf, checkCache: string) =
          "; skipping plugin validation (build it with `hastur build validator` ",
          "or pass --novalidate to silence this)"
     return
-  makePluginCache checkCache
-  let checkCmd = pluginCompileCmd(config, checkCache) & " check " & quoteShell(nf)
-  # Captured, not inherited: on failure the build below reports the same
-  # diagnostics, and printing them twice would only obscure them.
-  var checkCode = 0
+  let args = ["--nimcache:" & cacheDir, nf]
+  var code = -1
   try:
-    # Positional, not `.exitCode`: nimony's own `execCmdEx` returns an unnamed
-    # tuple, and this module is compiled by nimony when it compiles itself.
-    checkCode = int(execCmdEx(checkCmd)[1])
+    let p = startProcess(v, args = args, options = {poParentStreams})
+    code = waitForExit(p)
+    close p
   except:
-    checkCode = -1
-  if checkCode != 0: return
-  exec quoteShell(v) & " --nimcache:" & quoteShell(checkCache) & " " & quoteShell(nf)
+    code = -1
+  if code != 0:
+    vfsRemove staging
+    quit("FAILURE: " & renderCmd(v, args))
 
 func pluginDepFile*(exefile: string): string =
   ## The source files the last build of the plugin `exefile` read: inputs of
@@ -800,15 +842,15 @@ func pluginDepFile*(exefile: string): string =
 proc buildPluginInto(config: NifConfig; nf, exefile, scratch: string; depFile = "") =
   ## Build a plugin's `.nim` source `nf` as the executable `exefile`. Plugins
   ## import `lib/plugins.nim` and are compiled by Nimony itself. The
-  ## sub-compiles work in `<scratch>_d` (the build) and `<scratch>_v` (the
-  ## validator's sem-only run); the caller owns these directories. A non-empty
-  ## `depFile` receives the plugin's source files (`--depfile`).
+  ## sub-compile works in `<scratch>_d` (the caller owns this directory). A
+  ## non-empty `depFile` receives the plugin's source files (`--depfile`).
   ##
-  ## The link target is a temporary sibling, never `exefile` itself, and it is
-  ## moved into place as one operation once it is complete. Nothing ever opens
-  ## the live path for writing: a process executing the old plugin keeps its
-  ## inode, and one starting afterwards sees a complete file.
-  runValidatorOnPlugin(config, nf, scratch & "_v")
+  ## The link target is a temporary sibling, never `exefile` itself. Once the
+  ## compile succeeds, `validator` inspects the `.s.nif` already built in
+  ## `<scratch>_d`, and only after validation passes is `staging` moved into
+  ## `exefile` as one atomic operation. Nothing ever opens the live path for
+  ## writing: a process executing the old plugin keeps its inode, and one
+  ## starting afterwards sees a complete, validated executable.
   let cacheDir = scratch & "_d"
   makePluginCache cacheDir
   # The temp suffix goes before the extension, never after it: nifasm's PE
@@ -825,6 +867,7 @@ proc buildPluginInto(config: NifConfig; nf, exefile, scratch: string; depFile = 
   cmd.add " c "
   cmd.add quoteShell(nf)
   exec cmd
+  runValidatorOnPlugin(config, nf, cacheDir, staging)
   if not vfsMoveInto(staging, exefile):
     vfsRemove staging   # no `.tmp.NNN` litter
     quit "FAILURE: cannot install plugin executable " & exefile
@@ -841,14 +884,13 @@ proc ensurePlugin(config: NifConfig; nf, exefile: string) =
   ## The lazy fallback for a plugin the build graph did not provide: a
   ## `{.plugin.}` pragma nifler could not see, or a hand-driven `nimsem m`.
   ## Several nimsem processes may get here for the same plugin at once, so it
-  ## shares nothing that could be corrupted: the sub-compiles run in throwaway
-  ## per-process caches, and the executable is installed atomically. The
-  ## worst case of a collision is a redundant compile.
+  ## shares nothing that could be corrupted: the sub-compile runs in a
+  ## throwaway per-process cache, and the executable is installed atomically.
+  ## The worst case of a collision is a redundant compile.
   if not needsRecompile(nf, exefile): return
   let scratch = atomicTempPath(exefile)
   buildPluginInto(config, nf, exefile, scratch)
   vfsRemoveTree scratch & "_d"
-  vfsRemoveTree scratch & "_v"
 
 proc writeFileIfChanged*(file, content: string) {.canRaise.} =
   if os.fileExists(file) and readFile(file) == content:

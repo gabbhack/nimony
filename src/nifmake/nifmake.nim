@@ -68,6 +68,8 @@ type
   InputsOf* = object
     cmd*: string      ## the command whose nodes' outputs are meant
     suffix*: string   ## only the outputs ending in this; "" = all of them
+    orderOnly*: bool  ## `(orderof ...)`: wait on the phase barrier without
+                      ## counting its files as staleness inputs
 
   Phase* = object
     ## One distinct `(inputsof <cmd> "suffix")`: the outputs it stands for,
@@ -88,6 +90,8 @@ type
       ## `phases` once the whole file is parsed (see `resolveInputsOf`)
     phases*: seq[int]
       ## `Dag.phases` whose files are inputs of this node, next to `inputs`
+    orderPhases*: seq[int]
+      ## `Dag.phases` whose barrier orders this node without staleness edges
     feeds*: seq[int]
       ## `Dag.phases` this node's outputs belong to
     barrier*: bool
@@ -285,8 +289,12 @@ proc resolveInputsOf(dag: var Dag) =
         dag.nodes.add barrier
         dag.phases.add Phase(files: files, barrier: barrierId)
         byKey[(x.cmd, x.suffix)] = phaseId
-      if phaseId notin dag.nodes[nodeId].phases:
-        dag.nodes[nodeId].phases.add phaseId
+      if x.orderOnly:
+        if phaseId notin dag.nodes[nodeId].orderPhases:
+          dag.nodes[nodeId].orderPhases.add phaseId
+      else:
+        if phaseId notin dag.nodes[nodeId].phases:
+          dag.nodes[nodeId].phases.add phaseId
 
 proc findDependencies(dag: var Dag; nodeId: int) =
   ## Find dependencies for a node and link them
@@ -298,6 +306,10 @@ proc findDependencies(dag: var Dag; nodeId: int) =
     if depId >= 0 and depId != nodeId and not seen.containsOrIncl(depId):
       node.deps.add(depId)
   for phaseId in node.phases:
+    let depId = dag.phases[phaseId].barrier
+    if not seen.containsOrIncl(depId):
+      node.deps.add(depId)
+  for phaseId in node.orderPhases:
     let depId = dag.phases[phaseId].barrier
     if not seen.containsOrIncl(depId):
       node.deps.add(depId)
@@ -1292,13 +1304,14 @@ proc parseDoRule(n: var Cursor; dag: var Dag) =
             depfile = n.strVal
             outputs.add depfile
             inc n
-        elif tag == "inputsof":
+        elif tag == "inputsof" or tag == "orderof":
           # "every output of every node running <cmd>" — the whole-program
           # dependency a codegen node has on a phase that precedes it, written
           # once instead of naming N files per node (which is N*N strings for
           # N modules and dominated the .build.nif). A string after the
-          # command keeps only the outputs with that suffix.
-          var x = InputsOf(cmd: "", suffix: "")
+          # command keeps only the outputs with that suffix. `(orderof ...)`
+          # adds only the ordering edge to the phase barrier, not staleness.
+          var x = InputsOf(cmd: "", suffix: "", orderOnly: tag == "orderof")
           while n.hasMore:
             if n.kind == Ident:
               x.cmd = n.strVal

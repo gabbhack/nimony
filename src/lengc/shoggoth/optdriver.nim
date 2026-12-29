@@ -21,6 +21,7 @@ import std / [os, assertions, strutils, syncio, sets, envvars, tables]
 import ".." / ".." / "lib" / nifcoreparse   # parse/serialize; re-exports nifcore
 import ".." / ".." / "lib" / nifcdecl        # createLengTagPool, stmtKind, takeProcDecl
 import ".." / ".." / "lib" / lengiface       # writeLengInterface (`.oc.idx.nif`)
+from ".." / ".." / "lib" / vfs import vfsWriteIfChanged
 import induction_variables                     # runInductionVariables (live pass)
 import cse                                     # runCSE + collectFunctionSummaries
 import scalarizer                              # runScalarize (object → field scalars / SROA)
@@ -440,7 +441,7 @@ proc processFile*(input, output: string; verify = false;
     skip d
   var optimized = optimizeModule(src, suffix, st, addr typeCtx, eng, target)
   checkWellFormed(optimized)
-  onRaiseQuit writeFile(output, toModuleString(optimized, "." & extractModuleSuffix(output)))
+  vfsWriteIfChanged(output, toModuleString(optimized, "." & extractModuleSuffix(output)))
   onRaiseQuit writeLengInterface(optimized, output)
   if verify:
     var back = parseFromFile(output, 4000, sharedTags = createLengTagPool())
