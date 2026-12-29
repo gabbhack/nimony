@@ -441,3 +441,102 @@ block:
       assert t.pop(ClumpKey(value: i), v) and v == i * 2
       assert o.pop(ClumpKey(value: i), v) and v == i * 2
   assert t.len == 0 and o.len == 0
+
+block:
+  # Strided integer keys in CountTable (exercises scrambled initialProbe).
+  var ct = initCountTable[int]()
+  for i in 0 ..< 1000:
+    ct.inc(i * 256, (i mod 7) + 1)
+  assert ct.len == 1000
+  for i in 0 ..< 1000:
+    assert ct[i * 256] == (i mod 7) + 1
+    assert ct[i * 256 + 1] == 0
+  for i in countup(0, 999, 2):
+    ct.del(i * 256)
+  assert ct.len == 500
+  var popped = 0
+  for i in countup(1, 999, 2):
+    assert ct.pop(i * 256, popped)
+    assert popped == (i mod 7) + 1
+  assert ct.len == 0
+
+block:
+  # Table getPtr/mgetPtr and del of last element (both tiny and indexed).
+  var t = initTable[int, int]()
+  assert t.getPtr(1) == nil
+  assert t.mgetPtr(1) == nil
+  for i in 0 ..< 3:
+    t[i] = i * 10
+  let pTiny = t.mgetPtr(2)
+  assert pTiny != nil and pTiny[] == 20
+  pTiny[] = 25
+  assert t.getPtr(2)[] == 25
+  t.del(2) # idx == last in tiny table
+  assert t.getPtr(2) == nil and t.len == 2
+
+  for i in 2 ..< 30:
+    t[i] = i * 10
+  assert t.len == 30
+  let pHit = t.mgetPtr(29)
+  assert pHit != nil and pHit[] == 290
+  pHit[] = 295
+  assert t.getPtr(29)[] == 295
+  assert t.getPtr(999) == nil
+  # Delete last element repeatedly, then middle, then below HashThreshold and regrow.
+  for i in countdown(29, 20):
+    t.del(i)
+    assert not t.hasKey(i)
+  assert t.len == 20
+  for i in 0 ..< 20:
+    assert t.getPtr(i)[] == i * 10
+  for i in 0 ..< 18:
+    t.del(i)
+  assert t.len == 2
+  assert t.getPtr(18)[] == 180 and t.getPtr(19)[] == 190
+  for i in 100 ..< 120:
+    assert not t.hasKeyOrPut(i, i * 2)
+    assert t.hasKeyOrPut(i, -1)
+    assert t.mgetOrPut(i, -2) == i * 2
+  assert t.len == 22
+
+block:
+  # OrderedTable in-place shiftDel / single-lookup pop with heap-owning strings:
+  # front, middle, tail deletions and dense deletion preserve exact order.
+  var o = initOrderedTable[int, string]()
+  for i in 0 ..< 60:
+    o[i] = "val_" & $i
+  # Delete tail (idx == last fast path)
+  var s = ""
+  assert o.pop(59, s) and s == "val_59"
+  assert not o.hasKey(59)
+  # Delete front
+  o.del(0)
+  assert not o.hasKey(0)
+  # Delete evens in middle
+  for i in countup(2, 58, 2):
+    if i mod 4 == 0:
+      assert o.pop(i, s) and s == "val_" & $i
+    else:
+      o.del(i)
+  assert o.len == 29
+  var expectedKeys: seq[int] = @[]
+  for i in countup(1, 57, 2):
+    expectedKeys.add i
+    assert o.hasKey(i)
+    assert o.getOrQuit(i) == "val_" & $i
+  var actualKeys: seq[int] = @[]
+  for k, v in o.pairs:
+    actualKeys.add k
+    assert v == "val_" & $k
+  assert actualKeys == expectedKeys
+  # Delete down to 0, then re-insert and verify order + lookups.
+  for i in countup(1, 57, 2):
+    o.del(i)
+  assert o.len == 0
+  for i in [40, 10, 30, 20, 50, 60]:
+    o[i] = "new_" & $i
+  actualKeys = @[]
+  for k in o.keys: actualKeys.add k
+  assert actualKeys == @[40, 10, 30, 20, 50, 60]
+  for i in [40, 10, 30, 20, 50, 60]:
+    assert o.getOrQuit(i) == "new_" & $i

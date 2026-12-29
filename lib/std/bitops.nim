@@ -35,17 +35,81 @@ type
 
 template bitWidth[T: BitInteger](x: T): int = sizeof(x) * 8
 
+const HardwareBitScan = not defined(noIntrinsicsBitOpts) and not defined(vcc) and
+                        (defined(amd64) or defined(arm64) or not defined(nimNativeBackend))
+  ## Where the `Ctz` and `Clz` intrinsics have a lowering: C/LLVM (GCC/Clang
+  ## builtins), wasm32/JS, and the 64-bit native targets (`amd64`, `arm64`).
+  ## 32-bit native targets and MSVC use an O(1) binary-search fallback instead.
+
+when HardwareBitScan:
+  func ctz32Ins(x: uint32): int32 {.intrinsic: "Ctz".}
+  func ctz64Ins(x: uint64): int32 {.intrinsic: "Ctz".}
+  func clz32Ins(x: uint32): int32 {.intrinsic: "Clz".}
+  func clz64Ins(x: uint64): int32 {.intrinsic: "Clz".}
+else:
+  func ctz32Ins(x: uint32): int32 {.inline.} =
+    var v = x
+    var n = 0'i32
+    if (v and 0x0000_FFFF'u32) == 0'u32: n = n + 16'i32; v = v shr 16
+    if (v and 0x0000_00FF'u32) == 0'u32: n = n + 8'i32; v = v shr 8
+    if (v and 0x0000_000F'u32) == 0'u32: n = n + 4'i32; v = v shr 4
+    if (v and 0x0000_0003'u32) == 0'u32: n = n + 2'i32; v = v shr 2
+    if (v and 0x0000_0001'u32) == 0'u32: n = n + 1'i32
+    result = n
+
+  func ctz64Ins(x: uint64): int32 {.inline.} =
+    var v = x
+    var n = 0'i32
+    if (v and 0x0000_0000_FFFF_FFFF'u64) == 0'u64: n = n + 32'i32; v = v shr 32
+    if (v and 0x0000_0000_0000_FFFF'u64) == 0'u64: n = n + 16'i32; v = v shr 16
+    if (v and 0x0000_0000_0000_00FF'u64) == 0'u64: n = n + 8'i32; v = v shr 8
+    if (v and 0x0000_0000_0000_000F'u64) == 0'u64: n = n + 4'i32; v = v shr 4
+    if (v and 0x0000_0000_0000_0003'u64) == 0'u64: n = n + 2'i32; v = v shr 2
+    if (v and 0x0000_0000_0000_0001'u64) == 0'u64: n = n + 1'i32
+    result = n
+
+  func clz32Ins(x: uint32): int32 {.inline.} =
+    var v = x
+    var n = 0'i32
+    if (v and 0xFFFF_0000'u32) == 0'u32: n = n + 16'i32; v = v shl 16
+    if (v and 0xFF00_0000'u32) == 0'u32: n = n + 8'i32; v = v shl 8
+    if (v and 0xF000_0000'u32) == 0'u32: n = n + 4'i32; v = v shl 4
+    if (v and 0xC000_0000'u32) == 0'u32: n = n + 2'i32; v = v shl 2
+    if (v and 0x8000_0000'u32) == 0'u32: n = n + 1'i32
+    result = n
+
+  func clz64Ins(x: uint64): int32 {.inline.} =
+    var v = x
+    var n = 0'i32
+    if (v and 0xFFFF_FFFF_0000_0000'u64) == 0'u64: n = n + 32'i32; v = v shl 32
+    if (v and 0xFFFF_0000_0000_0000'u64) == 0'u64: n = n + 16'i32; v = v shl 16
+    if (v and 0xFF00_0000_0000_0000'u64) == 0'u64: n = n + 8'i32; v = v shl 8
+    if (v and 0xF000_0000_0000_0000'u64) == 0'u64: n = n + 4'i32; v = v shl 4
+    if (v and 0xC000_0000_0000_0000'u64) == 0'u64: n = n + 2'i32; v = v shl 2
+    if (v and 0x8000_0000_0000_0000'u64) == 0'u64: n = n + 1'i32
+    result = n
+
 # --- countSetBits / popcount ---
 
 func countSetBits*[T: BitInteger](x: T): int {.inline.} =
   ## Counts the set bits in `x` (the Hamming weight / population count).
-  # Kernighan's algorithm: clears the lowest set bit each iteration, so it
-  # loops exactly `popcount` times and needs no width-specific table.
-  var v = x
-  result = 0
-  while v != T(0):
-    v = v and (v - T(1))
-    inc result
+  when T is uint8 or T is uint16 or T is uint32:
+    result = countBits32(uint32(x))
+  elif T is uint64:
+    result = countBits64(uint64(x))
+  elif T is uint:
+    when sizeof(uint) == 8:
+      result = countBits64(uint64(x))
+    else:
+      result = countBits32(uint32(x))
+  else:
+    # Kernighan's algorithm: clears the lowest set bit each iteration, so it
+    # loops exactly `popcount` times and needs no width-specific table.
+    var v = x
+    result = 0
+    while v != T(0):
+      v = v and (v - T(1))
+      inc result
 
 func popcount*[T: BitInteger](x: T): int {.inline.} =
   ## Alias for `countSetBits`.
@@ -62,40 +126,88 @@ func parityBits*[T: BitInteger](x: T): int {.inline.} =
 func firstSetBit*[T: BitInteger](x: T): int {.inline.} =
   ## Returns the 1-based index of the least-significant set bit of `x`.
   ## Returns `0` when `x` is `0`.
-  if x == T(0): result = 0
+  when T is uint8 or T is uint16 or T is uint32:
+    if x == T(0): result = 0
+    else: result = int(ctz32Ins(uint32(x))) + 1
+  elif T is uint64:
+    if x == T(0): result = 0
+    else: result = int(ctz64Ins(uint64(x))) + 1
+  elif T is uint:
+    if x == T(0): result = 0
+    else:
+      when sizeof(uint) == 8:
+        result = int(ctz64Ins(uint64(x))) + 1
+      else:
+        result = int(ctz32Ins(uint32(x))) + 1
   else:
-    var v = x
-    result = 1
-    while (v and T(1)) == T(0):
-      v = v shr 1
-      inc result
+    if x == T(0): result = 0
+    else:
+      var v = x
+      result = 1
+      while (v and T(1)) == T(0):
+        v = v shr 1
+        inc result
 
 # --- trailingZeroBits ---
 
 func trailingZeroBits*[T: BitInteger](x: T): int {.inline.} =
   ## Returns the number of trailing zero bits of `x`, or the bit width when
   ## `x` is `0`.
-  if x == T(0): result = bitWidth(x)
+  when T is uint8 or T is uint16 or T is uint32:
+    if x == T(0): result = bitWidth(x)
+    else: result = int(ctz32Ins(uint32(x)))
+  elif T is uint64:
+    if x == T(0): result = 64
+    else: result = int(ctz64Ins(uint64(x)))
+  elif T is uint:
+    if x == T(0): result = bitWidth(x)
+    else:
+      when sizeof(uint) == 8:
+        result = int(ctz64Ins(uint64(x)))
+      else:
+        result = int(ctz32Ins(uint32(x)))
   else:
-    var v = x
-    result = 0
-    while (v and T(1)) == T(0):
-      v = v shr 1
-      inc result
+    if x == T(0): result = bitWidth(x)
+    else:
+      var v = x
+      result = 0
+      while (v and T(1)) == T(0):
+        v = v shr 1
+        inc result
 
 # --- leadingZeroBits ---
 
 func leadingZeroBits*[T: BitInteger](x: T): int {.inline.} =
   ## Returns the number of leading (most-significant) zero bits of `x`, or the
   ## bit width when `x` is `0`.
-  if x == T(0): result = bitWidth(x)
+  when T is uint8:
+    if x == T(0): result = 8
+    else: result = int(clz32Ins(uint32(x))) - 24
+  elif T is uint16:
+    if x == T(0): result = 16
+    else: result = int(clz32Ins(uint32(x))) - 16
+  elif T is uint32:
+    if x == T(0): result = 32
+    else: result = int(clz32Ins(uint32(x)))
+  elif T is uint64:
+    if x == T(0): result = 64
+    else: result = int(clz64Ins(uint64(x)))
+  elif T is uint:
+    if x == T(0): result = bitWidth(x)
+    else:
+      when sizeof(uint) == 8:
+        result = int(clz64Ins(uint64(x)))
+      else:
+        result = int(clz32Ins(uint32(x)))
   else:
-    let topBit = T(1) shl (bitWidth(x) - 1)
-    var v = x
-    result = 0
-    while (v and topBit) == T(0):
-      v = v shl 1
-      inc result
+    if x == T(0): result = bitWidth(x)
+    else:
+      let topBit = T(1) shl (bitWidth(x) - 1)
+      var v = x
+      result = 0
+      while (v and topBit) == T(0):
+        v = v shl 1
+        inc result
 
 # --- bitand / bitor / bitxor / bitnot ---
 
