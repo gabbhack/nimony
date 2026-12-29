@@ -23,7 +23,7 @@
 ## * `sets module <sets.html>`_ for general hash sets
 ## * `intsets module <intsets.html>`_ for the non-generic `int` case
 
-import tables
+import tables, bitops
 
 const
   UIntSize = when defined(cpu16): 16'u
@@ -51,11 +51,24 @@ func bitPos[A: Ordinal](key: A): uint {.inline.} =
   cast[uint](int(key))
 
 func countBits(x: uint): int {.inline.} =
-  var v = x
-  result = 0
-  while v != 0'u:
-    v = v and (v - 1'u) # clears the lowest set bit
-    inc result
+  when UIntSize == 64'u:
+    countBits64(uint64(x))
+  else:
+    countBits32(uint32(x))
+
+func isEmptyTrunk(tr: Trunk): bool {.inline.} =
+  var acc = 0'u
+  for b in 0'u ..< TrunkSize:
+    acc = acc or tr.a[b]
+  result = acc == 0'u
+
+func orTrunk(dst: var Trunk; src: Trunk) {.inline.} =
+  for b in 0'u ..< TrunkSize:
+    dst.a[b] = dst.a[b] or src.a[b]
+
+func subTrunk(dst: var Trunk; src: Trunk) {.inline.} =
+  for b in 0'u ..< TrunkSize:
+    dst.a[b] = dst.a[b] and not src.a[b]
 
 func setBit(tr: var Trunk; b: uint; c: int): bool {.inline, requires: b < TrunkSize.} =
   ## Sets the bit and tells whether it was set already.
@@ -83,11 +96,8 @@ func contains*[A: Ordinal](s: PackedSet[A]; key: A): bool =
     assert 8 notin a
 
   let (a, b, c) = split(bitPos(key))
-  if s.t.hasKey(a):
-    let tr = addr getOrQuit(s.t, a)
-    result = (tr.a[b] and (1'u shl c)) != 0'u
-  else:
-    result = false
+  let tr = s.t.getPtr(a)
+  result = tr != nil and (tr.a[b] and (1'u shl c)) != 0'u
 
 func incl*[A: Ordinal](s: var PackedSet[A]; key: A) =
   ## Includes `key` in `s`. Does nothing if it is already in there.
@@ -111,8 +121,9 @@ func excl*[A: Ordinal](s: var PackedSet[A]; key: A) =
   let (a, b, c) = split(bitPos(key))
   # No `mgetOrPut`: excluding from a trunk that does not exist must not
   # allocate one.
-  if s.t.hasKey(a):
-    discard clearBit(getOrQuit(s.t, a), b, c)
+  let idx = s.t.findIndex(a)
+  if idx >= 0:
+    discard clearBit(s.t.mvalAt(idx), b, c)
 
 func containsOrIncl*[A: Ordinal](s: var PackedSet[A]; key: A): bool =
   ## Includes `key` in `s` and tells whether it was already in there.
@@ -132,8 +143,9 @@ func missingOrExcl*[A: Ordinal](s: var PackedSet[A]; key: A): bool =
     assert a.missingOrExcl(5) == true
 
   let (a, b, c) = split(bitPos(key))
-  if s.t.hasKey(a):
-    result = clearBit(getOrQuit(s.t, a), b, c)
+  let idx = s.t.findIndex(a)
+  if idx >= 0:
+    result = clearBit(s.t.mvalAt(idx), b, c)
   else:
     result = true
 
@@ -143,12 +155,14 @@ iterator items*[A: Ordinal](s: PackedSet[A]): A =
   ## does) and ascending within a trunk, so the traversal is reproducible
   ## across runs.
   for k, tr in s.t.pairs:
+    let base = k * BitsPerTrunk
     for b in 0'u ..< TrunkSize:
-      let word = tr.a[b]
-      if word != 0'u:
-        for c in 0'u ..< UIntSize:
-          if (word and (1'u shl c)) != 0'u:
-            yield A(cast[int](k * BitsPerTrunk + b * UIntSize + c))
+      var word = tr.a[b]
+      let wordBase = base + b * UIntSize
+      while word != 0'u:
+        let c = uint(trailingZeroBits(word))
+        yield A(cast[int](wordBase + c))
+        word = word and (word - 1'u)
 
 func len*[A: Ordinal](s: PackedSet[A]): int =
   ## The number of elements in `s`.
@@ -192,7 +206,11 @@ func incl*[A: Ordinal](s: var PackedSet[A]; other: PackedSet[A]) =
     a.incl(toPackedSet([5]))
     assert len(a) == 2
 
-  for item in items(other): incl(s, item)
+  if addr(s) == addr(other):
+    return
+  for k, tr in other.t.pairs:
+    if not isEmptyTrunk(tr):
+      orTrunk(s.t.mgetOrPut(k, default(Trunk)), tr)
 
 func excl*[A: Ordinal](s: var PackedSet[A]; other: PackedSet[A]) =
   ## Excludes every element of `other` from `s` -- the in-place `s - other`.
@@ -201,33 +219,94 @@ func excl*[A: Ordinal](s: var PackedSet[A]; other: PackedSet[A]) =
     a.excl(toPackedSet([5]))
     assert len(a) == 1
 
-  for item in items(other): excl(s, item)
+  if addr(s) == addr(other):
+    s.clear()
+    return
+  if s.t.len <= other.t.len:
+    for k, dst in s.t.mpairs:
+      let otr = other.t.getPtr(k)
+      if otr != nil:
+        subTrunk(dst, otr[])
+  else:
+    for k, otr in other.t.pairs:
+      if not isEmptyTrunk(otr):
+        let idx = s.t.findIndex(k)
+        if idx >= 0:
+          subTrunk(s.t.mvalAt(idx), otr)
 
 func union*[A: Ordinal](s1, s2: PackedSet[A]): PackedSet[A] =
   ## The union of `s1` and `s2`.
+  if s1.t.len == 0:
+    return s2
   result = s1
   incl(result, s2)
 
 func intersection*[A: Ordinal](s1, s2: PackedSet[A]): PackedSet[A] =
   ## The intersection of `s1` and `s2`.
   result = initPackedSet[A]()
-  for item in items(s1):
-    if contains(s2, item):
-      incl(result, item)
+  if s1.t.len <= s2.t.len:
+    for k, tr1 in s1.t.pairs:
+      let tr2 = s2.t.getPtr(k)
+      if tr2 != nil:
+        var tmp = default(Trunk)
+        var acc = 0'u
+        for b in 0'u ..< TrunkSize:
+          let w = tr1.a[b] and tr2.a[b]
+          tmp.a[b] = w
+          acc = acc or w
+        if acc != 0'u:
+          result.t[k] = tmp
+  else:
+    for k, tr2 in s2.t.pairs:
+      let tr1 = s1.t.getPtr(k)
+      if tr1 != nil:
+        var tmp = default(Trunk)
+        var acc = 0'u
+        for b in 0'u ..< TrunkSize:
+          let w = tr1.a[b] and tr2.a[b]
+          tmp.a[b] = w
+          acc = acc or w
+        if acc != 0'u:
+          result.t[k] = tmp
 
 func difference*[A: Ordinal](s1, s2: PackedSet[A]): PackedSet[A] =
   ## The difference of `s1` and `s2`: everything in `s1` that is not in `s2`.
   result = initPackedSet[A]()
-  for item in items(s1):
-    if not contains(s2, item):
-      incl(result, item)
+  for k, tr1 in s1.t.pairs:
+    let tr2 = s2.t.getPtr(k)
+    if tr2 == nil:
+      if not isEmptyTrunk(tr1):
+        result.t[k] = tr1
+    else:
+      var tmp = default(Trunk)
+      var acc = 0'u
+      for b in 0'u ..< TrunkSize:
+        let w = tr1.a[b] and not tr2.a[b]
+        tmp.a[b] = w
+        acc = acc or w
+      if acc != 0'u:
+        result.t[k] = tmp
 
 func symmetricDifference*[A: Ordinal](s1, s2: PackedSet[A]): PackedSet[A] =
   ## Everything that is in exactly one of `s1` and `s2`.
-  result = s1
-  for item in items(s2):
-    if containsOrIncl(result, item):
-      excl(result, item)
+  result = initPackedSet[A]()
+  for k, tr1 in s1.t.pairs:
+    let tr2 = s2.t.getPtr(k)
+    if tr2 == nil:
+      if not isEmptyTrunk(tr1):
+        result.t[k] = tr1
+    else:
+      var tmp = default(Trunk)
+      var acc = 0'u
+      for b in 0'u ..< TrunkSize:
+        let w = tr1.a[b] xor tr2.a[b]
+        tmp.a[b] = w
+        acc = acc or w
+      if acc != 0'u:
+        result.t[k] = tmp
+  for k, tr2 in s2.t.pairs:
+    if not s1.t.hasKey(k) and not isEmptyTrunk(tr2):
+      result.t[k] = tr2
 
 func `+`*[A: Ordinal](s1, s2: PackedSet[A]): PackedSet[A] {.inline.} =
   ## Alias for `union`.
@@ -247,28 +326,82 @@ func disjoint*[A: Ordinal](s1, s2: PackedSet[A]): bool =
     assert disjoint(toPackedSet([1, 2]), toPackedSet([3, 4]))
     assert not disjoint(toPackedSet([1, 2]), toPackedSet([2, 3]))
 
-  for item in items(s1):
-    if contains(s2, item):
-      return false
+  if s1.t.len <= s2.t.len:
+    for k, tr1 in s1.t.pairs:
+      let tr2 = s2.t.getPtr(k)
+      if tr2 != nil:
+        for b in 0'u ..< TrunkSize:
+          if (tr1.a[b] and tr2.a[b]) != 0'u:
+            return false
+  else:
+    for k, tr2 in s2.t.pairs:
+      let tr1 = s1.t.getPtr(k)
+      if tr1 != nil:
+        for b in 0'u ..< TrunkSize:
+          if (tr1.a[b] and tr2.a[b]) != 0'u:
+            return false
   return true
 
 func `<=`*[A: Ordinal](s1, s2: PackedSet[A]): bool =
   ## True if `s1` is a subset of `s2` (`s1` may equal `s2`).
-  for item in items(s1):
-    if not contains(s2, item):
-      return false
+  for k, tr1 in s1.t.pairs:
+    let tr2 = s2.t.getPtr(k)
+    if tr2 == nil:
+      if not isEmptyTrunk(tr1):
+        return false
+    else:
+      for b in 0'u ..< TrunkSize:
+        if (tr1.a[b] and not tr2.a[b]) != 0'u:
+          return false
   return true
 
 func `<`*[A: Ordinal](s1, s2: PackedSet[A]): bool =
   ## True if `s1` is a *proper* subset of `s2`.
-  s1 <= s2 and not (s2 <= s1)
+  var strict = false
+  var matched = 0
+  for k, tr1 in s1.t.pairs:
+    let tr2 = s2.t.getPtr(k)
+    if tr2 == nil:
+      if not isEmptyTrunk(tr1):
+        return false
+    else:
+      inc matched
+      for b in 0'u ..< TrunkSize:
+        if (tr1.a[b] and not tr2.a[b]) != 0'u:
+          return false
+        if tr1.a[b] != tr2.a[b]:
+          strict = true
+  if strict:
+    return true
+  if matched == s2.t.len:
+    return false
+  for k, tr2 in s2.t.pairs:
+    if not s1.t.hasKey(k) and not isEmptyTrunk(tr2):
+      return true
+  return false
 
 func `==`*[A: Ordinal](s1, s2: PackedSet[A]): bool =
   ## True if both sets hold the same elements.
   runnableExamples:
     assert toPackedSet([1, 2]) == toPackedSet([2, 1, 2])
 
-  s1 <= s2 and s2 <= s1
+  var matched = 0
+  for k, tr1 in s1.t.pairs:
+    let tr2 = s2.t.getPtr(k)
+    if tr2 == nil:
+      if not isEmptyTrunk(tr1):
+        return false
+    else:
+      inc matched
+      for b in 0'u ..< TrunkSize:
+        if tr1.a[b] != tr2.a[b]:
+          return false
+  if matched == s2.t.len:
+    return true
+  for k, tr2 in s2.t.pairs:
+    if not s1.t.hasKey(k) and not isEmptyTrunk(tr2):
+      return false
+  return true
 
 func `$`*[A: Ordinal and Stringable](s: PackedSet[A]): string =
   ## Renders `s` as `{a, b, c}`. Needs `$` of the element type on top of the
