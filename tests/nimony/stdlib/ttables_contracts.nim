@@ -96,3 +96,10 @@ block:
   assert a.pop(3, v) and v == 3
   assert o.pop(3, v) and v == 3
   assert not a.hasKey(3) and not o.hasKey(3)
+  a.del(9)
+  o.del(9)
+  assert not a.hasKey(9) and not o.hasKey(9)
+  var ct2 = initCountTable[int]()
+  for i in 0 ..< 20:
+    ct2.inc(i * 64)
+  assert ct2[5 * 64] == 1

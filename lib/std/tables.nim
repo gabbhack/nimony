@@ -97,6 +97,29 @@ func fillHashPart[K: Keyable, V](t: var Table[K, V]) =
     let fullhash = hash(t.data[i][0])
     t.hashes[emptySlot(t.hashes, fullhash)] = HashEntry(fullhash: fullhash, position: i+1)
 
+func rawGetSlot[K: Keyable, V](t: Table[K, V]; k: K; kh: Hash): (int, int) =
+  ## Finds `k` in `t`, returning `(dataIdx, hashSlot)`.
+  ## When `t.hashes.len == 0`, returns `(dataIdx, -1)` or `(-1, -1)`.
+  ## When `t.hashes.len > 0`, returns `(dataIdx, slot)` on hit, or `(-1, slot)`
+  ## where `slot` is the first unfilled slot on `kh`'s probe sequence.
+  if t.hashes.len == 0:
+    for i in 0 ..< t.data.len:
+      if t.data[i][0] == k: return (i, -1)
+    result = (-1, -1)
+  else:
+    var h = probeStart(kh)
+    while true:
+      let s = int(h and high(t.hashes).uint)
+      let d = t.hashes[s]
+      if not isIndexed(d):
+        return (-1, s)
+      # `position` points into `data` for every filled entry; an entry that
+      # does not is no match rather than a read past its end
+      if d.fullhash == kh and d.position >= 1 and d.position <= t.data.len and
+          t.data[d.position-1][0] == k:
+        return (d.position-1, s)
+      inc h
+
 func rawGet[K: Keyable, V](t: Table[K, V]; k: K; kh: Hash): int {.
     ensures: result < t.data.len.} =
   if t.data.len <= HashThreshold or t.hashes.len == 0:
@@ -131,11 +154,11 @@ func hasKeyOrPut*[K: Keyable, V](t: var Table[K, V]; key: K; val: V): bool =
   ## True when `key` is present; otherwise inserts it with `val` and returns
   ## false.
   let hc = writeHash(t, key)
-  let index = rawGet(t, key, hc)
+  let (index, slot) = rawGetSlot(t, key, hc)
   if index >= 0:
     result = true
   else:
-    rawPut(t, key, val, hc)
+    rawPutAt(t, key, val, hc, slot)
     result = false
 
 func getOrDefault*[K: Keyable, V: HasDefault](t: Table[K, V]; k: K): V =
@@ -187,7 +210,9 @@ else:
       raise KeyError
     t.data[idx][1]
 
-func rawPut[K: Keyable, V](t: var Table[K, V]; k: sink K; v: sink V; h: Hash) =
+func rawPutAt[K: Keyable, V](t: var Table[K, V]; k: sink K; v: sink V;
+    h: Hash; slot: int) =
+  var targetSlot = slot
   if t.hashes.len == 0:
     # `fillHashPart` is the only thing that builds an index from `data`;
     # `resize` merely grows an existing one, so using it here would leave an
@@ -195,6 +220,7 @@ func rawPut[K: Keyable, V](t: var Table[K, V]; k: sink K; v: sink V; h: Hash) =
     # `rawGet` would trust it.
     if t.data.len >= HashThreshold:
       fillHashPart t
+      targetSlot = -1
   elif mustRehash(t.hashes.len, t.data.len):
     resize t.hashes
     if mustRehash(t.hashes.len, t.data.len):
@@ -204,6 +230,7 @@ func rawPut[K: Keyable, V](t: var Table[K, V]; k: sink K; v: sink V; h: Hash) =
       # the insert instead: it is an allocation failure like any other, and the
       # table stays consistent and usable.
       return
+    targetSlot = -1
   let oldLen = t.data.len
   t.data.add (k, v)
   # Two ways this can have no new entry to index: an index that could not be
@@ -213,24 +240,28 @@ func rawPut[K: Keyable, V](t: var Table[K, V]; k: sink K; v: sink V; h: Hash) =
   # so never matches it, but it stays filled forever, and enough of them make
   # `emptySlot` spin on a probe sequence with no free slot left.
   if t.data.len > oldLen and t.hashes.len > 0:
-    t.hashes[emptySlot(t.hashes, h)] = HashEntry(fullhash: h, position: t.data.len)
+    if targetSlot >= 0 and targetSlot < t.hashes.len:
+      t.hashes[targetSlot] = HashEntry(fullhash: h, position: t.data.len)
+    else:
+      t.hashes[emptySlot(t.hashes, h)] = HashEntry(fullhash: h, position: t.data.len)
 
 func `[]=`*[K: Keyable, V](t: var Table[K, V]; k: sink K; v: sink V) =
   ## Inserts or updates `k` with `v`.
   let hc = writeHash(t, k)
-  let idx = rawGet(t, k, hc)
+  let (idx, slot) = rawGetSlot(t, k, hc)
   if idx >= 0:
+    {.assume: idx < t.data.len.}
     t.data[idx][1] = v
   else:
-    rawPut(t, k, v, hc)
+    rawPutAt(t, k, v, hc, slot)
 
 func mgetOrPut*[K: Keyable, V](t: var Table[K, V]; k: sink K; v: sink V): var V =
   ## Returns `t[k]`, inserting `v` when `k` was missing; result is mutable.
   let hc = writeHash(t, k)
-  var idx = rawGet(t, k, hc)
+  var (idx, slot) = rawGetSlot(t, k, hc)
   if idx < 0:
     let oldLen = t.data.len
-    rawPut(t, k, v, hc)
+    rawPutAt(t, k, v, hc, slot)
     idx = t.data.len-1
     # When the insert was refused, `data.len-1` names the pair before the one
     # asked for, so a reference to someone else's value would escape. Both tests
@@ -239,6 +270,8 @@ func mgetOrPut*[K: Keyable, V](t: var Table[K, V]; k: sink K; v: sink V): var V 
     # what tells the contract prover that the index below is in range.
     if idx < 0 or t.data.len <= oldLen:
       raiseAssert "out of memory"
+  else:
+    {.assume: idx < t.data.len.}
   result = t.data[idx][1]
 
 func mgetOrPut*[K: Keyable, V: HasDefault](t: var Table[K, V];
@@ -306,51 +339,78 @@ func removeSlot(s: var seq[HashEntry]; slot: int) {.
   {.assume: 0 <= gap and gap < s.len.}
   s[gap] = HashEntry()
 
+func delAt[K: Keyable, V](t: var Table[K, V]; idx, slot: int) {.
+    requires: 0 <= idx and idx < t.data.len.} =
+  let last = t.data.len - 1
+  if t.hashes.len > 0:
+    if slot >= 0 and slot < t.hashes.len:
+      removeSlot(t.hashes, slot)
+    if idx != last:
+      {.assume: 0 <= last and last < t.data.len.}
+      let lastHash = hash(t.data[last][0])
+      let m = slotOf(t.hashes, lastHash, last+1)
+      if m >= 0: t.hashes[m].position = idx+1
+  if idx != last:
+    {.assume: 0 <= idx and idx <= last and last == t.data.len - 1.}
+    swap t.data[idx], t.data[last]
+  {.assume: 0 <= last and last <= t.data.len.}
+  t.data.shrink(last)
+
 func del*[K: Keyable, V](t: var Table[K, V]; k: K) =
   ## Removes `k` from `t`; does nothing when it is absent. Like `seq.del` this
   ## is O(1) and does not preserve the order: the last pair takes the place of
   ## the removed one. `OrderedTable.del` keeps the order.
   let hc = readHash(t, k)
-  let idx = rawGet(t, k, hc)
+  let (idx, slot) = rawGetSlot(t, k, hc)
   if idx < 0: return
-  let last = t.data.len - 1
-  if t.hashes.len > 0:
-    let lastHash = hash(t.data[last][0])
-    let s = slotOf(t.hashes, hc, idx+1)
-    if s >= 0: removeSlot(t.hashes, s)
-    let m = slotOf(t.hashes, lastHash, last+1)
-    if m >= 0: t.hashes[m].position = idx+1
-  {.assume: 0 <= idx and idx <= last and last == t.data.len - 1.}
-  swap t.data[idx], t.data[last]
-  t.data.shrink(last)
+  {.assume: idx < t.data.len.}
+  delAt(t, idx, slot)
 
 func pop*[K: Keyable, V: HasDefault](t: var Table[K, V]; key: K; val: var V): bool =
   ## Removes `key` and stores its value in `val`.
   let hc = readHash(t, key)
-  let index = rawGet(t, key, hc)
+  let (index, slot) = rawGetSlot(t, key, hc)
   if index < 0:
     result = false
   else:
+    {.assume: index < t.data.len.}
     val = move(t.data[index][1])
-    del(t, key)
+    {.assume: 0 <= index and index < t.data.len.}
+    delAt(t, index, slot)
     result = true
 
 func take*[K: Keyable, V: HasDefault](t: var Table[K, V]; key: K; val: var V): bool {.inline.} =
   pop(t, key, val)
 
-func shiftDel[K: Keyable, V](t: var Table[K, V]; k: K) =
-  ## Order-preserving `del`: shifts later entries down, then rebuilds the
-  ## index because the shift renamed every entry's data position.
-  let hc = readHash(t, k)
-  let idx = rawGet(t, k, hc)
-  if idx < 0: return
+func shiftDelAt[K: Keyable, V](t: var Table[K, V]; idx, slot: int) {.
+    requires: 0 <= idx and idx < t.data.len.} =
+  ## Order-preserving `del` at a known `(idx, slot)`: shifts later entries down
+  ## in-place via `swap`, shrinks `data`, and updates `hashes` in-place without
+  ## reallocating or rehashing.
+  let last = t.data.len - 1
   var j = idx
-  while j < t.data.len - 1:
-    let next = t.data[j+1]
-    t.data[j] = next
+  while j < last:
+    {.assume: 0 <= j and j + 1 < t.data.len.}
+    swap t.data[j], t.data[j+1]
     inc j
-  if t.data.len > 0: t.data.shrink(t.data.len - 1)
-  rebuildHashPart(t)
+  t.data.shrink(last)
+  if t.hashes.len > 0:
+    if slot >= 0 and slot < t.hashes.len:
+      removeSlot(t.hashes, slot)
+    if idx < last:
+      let removedPos = idx + 1
+      for i in 0 ..< t.hashes.len:
+        if t.hashes[i].position > removedPos:
+          dec t.hashes[i].position
+
+func shiftDel[K: Keyable, V](t: var Table[K, V]; k: K) =
+  ## Order-preserving `del`: shifts later entries down and updates the index
+  ## in-place.
+  let hc = readHash(t, k)
+  let (idx, slot) = rawGetSlot(t, k, hc)
+  if idx < 0: return
+  {.assume: idx < t.data.len.}
+  shiftDelAt(t, idx, slot)
 
 func initTable*[K, V](initialSize = defaultInitialSize): Table[K, V] =
   ## Creates an empty table, reserving room for `initialSize` entries.
@@ -414,7 +474,7 @@ func slotsNeeded(count: int): int {.inline, ensures: result > 0.} =
 func initialProbe(hc: Hash; mask: int): int {.inline,
     requires: mask >= 0, ensures: 0 <= result and result <= mask.} =
   ## Home slot for `hc`; `mask` is one less than a power-of-two table size.
-  result = int(hc and uint(mask))
+  result = int(probeStart(hc) and uint(mask))
   {.assume: 0 <= result and result <= mask.}
 
 func nextProbe(h, mask: int): int {.inline, requires: mask >= 0,
@@ -495,10 +555,16 @@ func del*[K: Keyable, V](t: var OrderedTable[K, V]; key: K) =
 
 func pop*[K: Keyable, V: HasDefault](t: var OrderedTable[K, V]; key: K;
                          val: var V): bool =
-  result = t.inner.hasKey(key)
-  if result:
-    val = move(t.inner.getOrQuit(key))
-    shiftDel(t.inner, key)
+  let hc = readHash(t.inner, key)
+  let (idx, slot) = rawGetSlot(t.inner, key, hc)
+  if idx < 0:
+    result = false
+  else:
+    {.assume: idx < t.inner.data.len.}
+    val = move(t.inner.data[idx][1])
+    {.assume: 0 <= idx and idx < t.inner.data.len.}
+    shiftDelAt(t.inner, idx, slot)
+    result = true
 
 func take*[K: Keyable, V: HasDefault](t: var OrderedTable[K, V]; key: K;
                           val: var V): bool {.inline.} =
