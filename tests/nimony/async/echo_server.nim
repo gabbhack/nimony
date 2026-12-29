@@ -34,6 +34,31 @@ proc server() {.passive.} =
       let line = readLine(s)
       writeLine(s, line)
       inc echoed
+
+    # Regression check for `scratch`/`flush` bounds: client calls `flush` with
+    # `0`, `-5`, and `9999` on a 5-byte `"hello"` staging buffer, repeats
+    # `flush(s, 9999)` on the emptied buffer, then reuses `s` for subsequent
+    # `scratch`/`flush` and `writeLine` calls before closing.
+    var head = default(array[5, char])
+    let gotHead = read(s, head, afterMs(5000))
+    const ExpectedHead = "hello"
+    if gotHead != ExpectedHead.len:
+      replyMismatch = true
+    else:
+      for k in 0 ..< ExpectedHead.len:
+        if head[k] != ExpectedHead[k]:
+          replyMismatch = true
+    writeLine(s, "ack1")
+
+    var tail = default(array[64, char])
+    let gotTail = read(s, tail, afterMs(5000))
+    const ExpectedTail = "world!\n"
+    if gotTail != ExpectedTail.len:
+      replyMismatch = true
+    else:
+      for k in 0 ..< ExpectedTail.len:
+        if tail[k] != ExpectedTail[k]:
+          replyMismatch = true
     close(s)
   except ErrorCode as e:
     serverLog.add "server error: " & $e & "\n"
@@ -56,6 +81,39 @@ proc client() {.passive.} =
         clientLog.add "mismatch: " & msg & " vs " & reply & "\n"
       else:
         inc verified
+
+    # Empty wbuf before any `scratch`: `0`, negative, and oversized counts are no-ops.
+    flush(s, 0)
+    flush(s, -5)
+    flush(s, 9999)
+
+    # Pre-grow capacity with sentinel bytes, then stage a 5-byte `"hello"` frame.
+    var pre = scratch(s, 64)
+    for k in 0 ..< pre.len: pre[k] = 'Z'
+    discard scratch(s, 0)
+    flush(s, 9999)
+
+    const Hello = "hello"
+    var stg = scratch(s, Hello.len)
+    for k in 0 ..< Hello.len: stg[k] = Hello[k]
+    flush(s, 0)
+    flush(s, -5)
+    flush(s, 9999)
+    # `flush` emptied `wbuf`, so a repeat flush sends nothing.
+    flush(s, 9999)
+
+    let ack = readLine(s, afterMs(5000))
+    if ack != "ack1":
+      replyMismatch = true
+
+    # Reuse `wbuf` and `s` for subsequent writes.
+    const World = "world"
+    var stg2 = scratch(s, 32)
+    for k in 0 ..< stg2.len: stg2[k] = 'X'
+    for k in 0 ..< World.len: stg2[k] = World[k]
+    flush(s, World.len)
+    flush(s, 9999)
+    writeLine(s, "!")
     close(s)
   except ErrorCode as e:
     clientLog.add "client error: " & $e & "\n"
