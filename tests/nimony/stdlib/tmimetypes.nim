@@ -36,11 +36,53 @@ block:
 
   a.register(ext = "fakext", mimetype = "application/x-fake")
   assert a.getMimetype("fakext") == "application/x-fake"
+  assert a.getExt("application/x-fake") == "fakext"
+  assert a.getExt("text/fakelang") == "txt"
+
+  # Registering a second ext for an existing mimetype keeps the first-match ext.
+  a.register(ext = "html2", mimetype = "text/html")
+  assert a.getMimetype("html2") == "text/html"
+  assert a.getExt("text/html") == "html"
+
+  # Overwriting the first-match ext ("html") falls through to the next ("htm").
+  a.register(ext = "HTML", mimetype = "application/x-custom-html")
+  assert a.getMimetype(".html") == "application/x-custom-html"
+  assert a.getExt("application/x-custom-html") == "html"
+  assert a.getExt("text/html") == "htm"
+
+  # Overwriting an earlier ext ("ez", index 0) to take an existing mimetype makes it win first-match.
+  a.register(ext = "ez", mimetype = "video/mp4")
+  assert a.getExt("video/mp4") == "ez"
+
+  # Re-registering same mapping is idempotent.
+  a.register(ext = "ez", mimetype = "VIDEO/MP4")
+  assert a.getExt("video/mp4") == "ez"
 
 block:
-  let empty: MimeDB = MimeDB()
+  # Verify duplicate-key entries in `const mimes` match OrderedTable first-match semantics.
+  let m = newMimetypes()
+  assert m.getMimetype("wmz") == "application/x-msmetafile"
+  assert m.getExt("application/x-ms-wmz") == "txt"
+  assert m.getExt("application/x-msmetafile") == "wmz"
+  assert m.getMimetype("sub") == "text/vnd.dvb.subtitle"
+  assert m.getExt("image/vnd.dvb.subtitle") == "txt"
+  assert m.getExt("text/vnd.dvb.subtitle") == "sub"
+
+  # Edge cases for leading dots and mixed case.
+  assert m.getMimetype(".") == "text/plain"
+  assert m.getMimetype("..mp4") == "text/plain"
+  assert m.getMimetype(".HTML") == "text/html"
+  assert m.getExt("Text/Plain") == "txt"
+  assert m.getExt("image/jpeg") == "jpeg"
+  assert m.getExt("video/mp4") == "mp4"
+
+block:
+  var empty: MimeDB = MimeDB()
   assert empty.getMimetype("txt") == "text/plain"
   assert empty.getExt("text/plain") == "txt"
+  empty.register("custom", "application/x-custom")
+  assert empty.getMimetype(".CUSTOM") == "application/x-custom"
+  assert empty.getExt("APPLICATION/X-CUSTOM") == "custom"
 
 assert mimes.len > 500
 assert mimes[0][0] == "ez"

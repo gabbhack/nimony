@@ -237,6 +237,51 @@ space around section name will be ignored
     assert reloaded.getSectionValue("Package", "name") == "changed"
     discard tryRemoveFile(path(filename))
 
+  block: # span-scan edge cases: trailing spaces, escapes, raw/triple strings, replace()
+    let longVal = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    let cfgText =
+      "[sec1]\n" &
+      "trailing_key   =   value with spaces    \n" &
+      "empty_str = \"\"\n" &
+      "long_str = \"" & longVal & "\"\n" &
+      "esc_edges = \"\\nmiddle\\\\end\\t\"\n" &
+      "raw_slash = r\"C:\\dir\\file\\n\"\n" &
+      "triple_q = \"\"\"\nline \"one\" and \"\"two\"\"\nline three\"\"\"\n" &
+      "--flag1:on\n" &
+      "--flag2:off\n" &
+      "[sec2]\n" &
+      "k1 = v1\n" &
+      "k2 = v2\n" &
+      "[sec1]\n" &
+      "reopened = yes   \n"
+    let dict = loadConfig(newStringStream(cfgText))
+    assert dict.getSectionValue("sec1", "trailing_key") == "value with spaces"
+    assert dict.getSectionValue("sec1", "empty_str") == ""
+    assert dict.getSectionValue("sec1", "long_str") == longVal
+    assert dict.getSectionValue("sec1", "esc_edges") == "\nmiddle\\end\t"
+    assert dict.getSectionValue("sec1", "raw_slash") == r"C:\dir\file\n"
+    assert dict.getSectionValue("sec1", "triple_q") ==
+      "line \"one\" and \"\"two\"\"\nline three"
+    assert dict.getSectionValue("sec1", "--flag1") == "on"
+    assert dict.getSectionValue("sec1", "--flag2") == "off"
+    assert dict.getSectionValue("sec1", "reopened") == "yes"
+    assert dict.getSectionValue("sec2", "k1") == "v1"
+    assert dict.getSectionValue("sec2", "k2") == "v2"
+
+    # Round-trip replace() with backslashes, CRLF, CR, LF, and plain spans
+    var outCfg = newConfig()
+    outCfg.setSectionKey("rt", "plain_special", "a@b.com/path")
+    outCfg.setSectionKey("rt", "slashes", "C:\\x\\y\\z")
+    outCfg.setSectionKey("rt", "crlf", "a\c\lb\cc\Ld")
+    outCfg.setSectionKey("rt", "quoted", "say \"hi\"\\bye")
+    let rendered = $outCfg
+    assert rendered.contains("slashes=\"C:\\\\x\\\\y\\\\z\"")
+    assert rendered.contains("crlf=\"a\\c\\lb\\nc\\nd\"")
+    let reparsed = loadConfig(newStringStream(rendered))
+    assert reparsed.getSectionValue("rt", "plain_special") == "a@b.com/path"
+    assert reparsed.getSectionValue("rt", "slashes") == "C:\\x\\y\\z"
+    assert reparsed.getSectionValue("rt", "crlf") == "a\c\lb\nc\nd"
+
   block: # a missing file raises IOError
     var err = Success
     try:
