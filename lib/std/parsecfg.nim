@@ -219,8 +219,14 @@ proc getString(c: var CfgParser; rawMode: bool) =
         c.tok.kind = tkInvalid
         break
       else:
-        add(c.tok.literal, charAt(c.buf, pos))
-        inc(pos)
+        let start = pos
+        while pos >= 0 and pos < c.buf.len and
+            c.buf[pos] notin {'"', '\c', '\L', EndOfFile}:
+          inc(pos)
+        if pos > start:
+          c.tok.literal.add toOpenArray(c.buf, start, pos - 1)
+        else:
+          break
     if closed:
       c.bufpos = pos + 3 # skip the three """
     else:
@@ -228,6 +234,17 @@ proc getString(c: var CfgParser; rawMode: bool) =
   else:
     # ordinary string literal
     while true:
+      let start = pos
+      if rawMode:
+        while pos >= 0 and pos < c.buf.len and
+            c.buf[pos] notin {'"', '\c', '\L', EndOfFile}:
+          inc(pos)
+      else:
+        while pos >= 0 and pos < c.buf.len and
+            c.buf[pos] notin {'"', '\\', '\c', '\L', EndOfFile}:
+          inc(pos)
+      if pos > start:
+        c.tok.literal.add toOpenArray(c.buf, start, pos - 1)
       let ch = charAt(c.buf, pos)
       if ch == '"':
         inc(pos) # skip '"'
@@ -235,26 +252,26 @@ proc getString(c: var CfgParser; rawMode: bool) =
       if ch in {'\c', '\L', EndOfFile}:
         c.tok.kind = tkInvalid
         break
-      if ch == '\\' and not rawMode:
-        c.bufpos = pos
-        getEscapedChar(c)
-        pos = c.bufpos
-      else:
-        add(c.tok.literal, ch)
-        inc(pos)
+      c.bufpos = pos
+      getEscapedChar(c)
+      pos = c.bufpos
     c.bufpos = pos
 
 func getSymbol(c: var CfgParser) =
-  var pos = c.bufpos
-  while true:
-    add(c.tok.literal, charAt(c.buf, pos))
+  let start = c.bufpos
+  var pos = start
+  if pos >= 0 and pos < c.buf.len:
     inc(pos)
-    if charAt(c.buf, pos) notin SymChars:
-      break
-
-  while c.tok.literal.len > 0 and c.tok.literal[^1] == ' ':
-    c.tok.literal.setLen(c.tok.literal.len - 1)
-
+    while pos < c.buf.len and c.buf[pos] in SymChars:
+      inc(pos)
+    var last = pos
+    while last > start and last <= c.buf.len and c.buf[last - 1] == ' ':
+      dec(last)
+    if last > start and last <= c.buf.len:
+      c.tok.literal.add toOpenArray(c.buf, start, last - 1)
+  else:
+    add(c.tok.literal, EndOfFile)
+    inc(pos)
   c.bufpos = pos
   c.tok.kind = tkSymbol
 
@@ -352,7 +369,7 @@ proc getKeyValPair(c: var CfgParser; kind: CfgEventKind): CfgEvent =
     if c.tok.kind in {tkEquals, tkColon}:
       rawGetTok(c)
       if c.tok.kind == tkSymbol:
-        result.value = c.tok.literal
+        result.value = move(c.tok.literal)
       else:
         result = CfgEvent(kind: cfgError,
           msg: errorStr(c, "symbol expected, but found: " & c.tok.literal))
@@ -413,18 +430,16 @@ proc loadConfig*(stream: Stream; filename: string = "[stream]"): Config =
   open(p, stream, filename)
   try:
     while true:
-      let e = next(p)
+      var e = next(p)
       case e.kind
       of cfgEof:
         break
       of cfgSectionStart:
-        curSection = e.section
+        curSection = move(e.section)
       of cfgKeyValuePair:
-        result.data.mgetOrPut(curSection,
-          initOrderedTable[string, string]())[e.key] = e.value
+        result.data.mgetOrPut(curSection)[move(e.key)] = move(e.value)
       of cfgOption:
-        result.data.mgetOrPut(curSection,
-          initOrderedTable[string, string]())["--" & e.key] = e.value
+        result.data.mgetOrPut(curSection)["--" & e.key] = move(e.value)
       of cfgError:
         break
   finally:
@@ -440,9 +455,15 @@ proc loadConfig*(filename: string): Config {.raises.} =
     stream.close()
 
 func replace(s: string): string =
-  var d = ""
+  var d = newStringOfCap(s.len)
   var i = 0
   while i < s.len:
+    let start = i
+    while i < s.len and s[i] notin {'\\', '\c', '\L'}:
+      inc(i)
+    if i > start:
+      d.add toOpenArray(s, start, i - 1)
+    if i >= s.len: break
     if s[i] == '\\':
       d.add(r"\\")
     elif s[i] == '\c' and i + 1 < s.len and s[i + 1] == '\l':
@@ -450,10 +471,8 @@ func replace(s: string): string =
       inc(i)
     elif s[i] == '\c':
       d.add(r"\n")
-    elif s[i] == '\L':
-      d.add(r"\n")
     else:
-      d.add(s[i])
+      d.add(r"\n")
     inc(i)
   result = d
 

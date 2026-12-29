@@ -441,3 +441,144 @@ block:
       assert t.pop(ClumpKey(value: i), v) and v == i * 2
       assert o.pop(ClumpKey(value: i), v) and v == i * 2
   assert t.len == 0 and o.len == 0
+
+block:
+  # Strided integer keys in CountTable (exercises scrambled initialProbe).
+  var ct = initCountTable[int]()
+  for i in 0 ..< 1000:
+    ct.inc(i * 256, (i mod 7) + 1)
+  assert ct.len == 1000
+  for i in 0 ..< 1000:
+    assert ct[i * 256] == (i mod 7) + 1
+    assert ct[i * 256 + 1] == 0
+  for i in countup(0, 999, 2):
+    ct.del(i * 256)
+  assert ct.len == 500
+  var popped = 0
+  for i in countup(1, 999, 2):
+    assert ct.pop(i * 256, popped)
+    assert popped == (i mod 7) + 1
+  assert ct.len == 0
+
+block:
+  # Table del of last element (both tiny and indexed), hasKeyOrPut, mgetOrPut.
+  var t = initTable[int, int]()
+  for i in 0 ..< 3:
+    t[i] = i * 10
+  t[2] = 25
+  assert t.getOrQuit(2) == 25
+  t.del(2) # idx == last in tiny table
+  assert not t.hasKey(2) and t.len == 2
+
+  for i in 2 ..< 30:
+    t[i] = i * 10
+  assert t.len == 30
+  t[29] = 295
+  assert t.getOrQuit(29) == 295
+  assert not t.hasKey(999)
+  # Delete last element repeatedly, then middle, then below HashThreshold and regrow.
+  for i in countdown(29, 20):
+    t.del(i)
+    assert not t.hasKey(i)
+  assert t.len == 20
+  for i in 0 ..< 20:
+    assert t.getOrQuit(i) == i * 10
+  for i in 0 ..< 18:
+    t.del(i)
+  assert t.len == 2
+  assert t.getOrQuit(18) == 180 and t.getOrQuit(19) == 190
+  for i in 100 ..< 120:
+    assert not t.hasKeyOrPut(i, i * 2)
+    assert t.hasKeyOrPut(i, -1)
+    assert t.mgetOrPut(i, -2) == i * 2
+  assert t.len == 22
+
+block:
+  # OrderedTable in-place shiftDel / single-lookup pop with heap-owning strings:
+  # front, middle, tail deletions and dense deletion preserve exact order.
+  var o = initOrderedTable[int, string]()
+  for i in 0 ..< 60:
+    o[i] = "val_" & $i
+  # Delete tail (idx == last fast path)
+  var s = ""
+  assert o.pop(59, s) and s == "val_59"
+  assert not o.hasKey(59)
+  # Delete front
+  o.del(0)
+  assert not o.hasKey(0)
+  # Delete evens in middle
+  for i in countup(2, 58, 2):
+    if i mod 4 == 0:
+      assert o.pop(i, s) and s == "val_" & $i
+    else:
+      o.del(i)
+  assert o.len == 29
+  var expectedKeys: seq[int] = @[]
+  for i in countup(1, 57, 2):
+    expectedKeys.add i
+    assert o.hasKey(i)
+    assert o.getOrQuit(i) == "val_" & $i
+  var actualKeys: seq[int] = @[]
+  for k, v in o.pairs:
+    actualKeys.add k
+    assert v == "val_" & $k
+  assert actualKeys == expectedKeys
+  # Delete down to 0, then re-insert and verify order + lookups.
+  for i in countup(1, 57, 2):
+    o.del(i)
+  assert o.len == 0
+  for i in [40, 10, 30, 20, 50, 60]:
+    o[i] = "new_" & $i
+  actualKeys = @[]
+  for k in o.keys: actualKeys.add k
+  assert actualKeys == @[40, 10, 30, 20, 50, 60]
+  for i in [40, 10, 30, 20, 50, 60]:
+    assert o.getOrQuit(i) == "new_" & $i
+
+func ctfeTablesCheck(): (int, string, int, string, int) =
+  var t = initTable[string, string]()
+  for i in 0 ..< 25:
+    let k = if i < 10: "k" & $i else: "long_table_key_prefix_number_" & $i
+    let v = if i < 10: "v" & $i else: "long_table_value_payload_number_" & $i
+    t[k] = v
+  discard t.hasKeyOrPut("k0", "ignored")
+  discard t.hasKeyOrPut("extra_long_inserted_key_123456", "extra_val")
+  t.del("k2")
+  t.del("long_table_key_prefix_number_24")
+  var poppedV = ""
+  assert t.pop("long_table_key_prefix_number_15", poppedV)
+
+  var o = initOrderedTable[int, string]()
+  for i in 0 ..< 25:
+    o[i] = "ordered_value_payload_" & $i
+  var oPop = ""
+  assert o.pop(24, oPop)
+  o.del(0)
+  assert o.pop(12, oPop)
+  var orderCheck = ""
+  for k, v in o.pairs:
+    if k == 1 or k == 11 or k == 13 or k == 23:
+      orderCheck.add $k & ":"
+
+  var ct = initCountTable[int]()
+  for i in 0 ..< 40:
+    ct.inc(i * 256, (i mod 5) + 1)
+  ct.del(10 * 256)
+  var cPop = 0
+  assert ct.pop(11 * 256, cPop)
+
+  result = (t.len, poppedV, o.len, orderCheck, ct.len * 100 + cPop)
+
+const CtfeTablesRes = ctfeTablesCheck()
+
+when CtfeTablesRes[0] == 23 and
+     CtfeTablesRes[1] == "long_table_value_payload_number_15" and
+     CtfeTablesRes[2] == 22 and
+     CtfeTablesRes[3] == "1:11:13:23:" and
+     CtfeTablesRes[4] == 3802:
+  const CtfeTablesOk = true
+else:
+  const CtfeTablesOk = false
+
+block: # CTFE regression check
+  assert CtfeTablesOk
