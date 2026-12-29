@@ -134,11 +134,11 @@ type
     ##
     ## The single-thread rule is the whole contract: touching one instance from
     ## two threads is a data race, not a slow path.
-    head: int
+    head*: int
       ## Oldest element.
-    count: int
-    data: seq[T]
-    mask: int
+    count*: int
+    data*: seq[T]
+    mask*: int
 
 proc tryEnqueue*[T: HasDefault](r: var LocalRing[T]; item: T;
                                capacity: int): bool =
