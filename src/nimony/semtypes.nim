@@ -175,7 +175,10 @@ proc semEnumType(c: var SemContext; dest: var TokenBuf; n: var Cursor; enumType:
       inc state.thisValue
       state.hasPrevField = true
     if state.hasHole:
-      dest.retagAt(start, HoleyEnumT, readonlyCursorAt(dest, start).info)
+      var startCur = readonlyCursorAt(dest, start)
+      let startInfo = startCur.info
+      endRead startCur
+      dest.retagAt(start, HoleyEnumT, startInfo)
     var baseType: Cursor
     if pragmaSize > 0:
       baseType = sizeToBaseType(c, pragmaSize, signed)
@@ -589,12 +592,20 @@ proc semInvokeImpl(c: var SemContext; dest: var TokenBuf; n: var Cursor;
   # The `(at …)` head emitted above is still open (sealed only at the end of
   # this proc), so `childCursor`'s jump is not valid yet; address the first
   # child by raw position instead.
-  let headPos = typeStart + tokenWidth(readonlyCursorAt(dest, typeStart))
-  let invokeHead =
-    if headPos < dest.len: readonlyCursorAt(dest, headPos)
-    else: default(Cursor)
-  if invokeHead.isSymbol:
-    headId = invokeHead.symId
+  var typeHead = readonlyCursorAt(dest, typeStart)
+  let headPos = typeStart + tokenWidth(typeHead)
+  endRead typeHead
+  var headIsSym = false
+  var headTypeKind = NoType
+  if headPos < dest.len:
+    var invokeHead = readonlyCursorAt(dest, headPos)
+    if invokeHead.isSymbol:
+      headIsSym = true
+      headId = invokeHead.symId
+    else:
+      headTypeKind = invokeHead.typeKind
+    endRead invokeHead
+  if headIsSym:
     # `Holder = object (m: Mask[int])` before `Mask[T]` in the same type
     # section: the instance is built from the generic's declaration, which
     # must be checked first; its raw form lacks what the check synthesizes
@@ -609,11 +620,10 @@ proc semInvokeImpl(c: var SemContext; dest: var TokenBuf; n: var Cursor;
       ok = true
   else:
     # symbol may have inlined into a magic
-    let kind = invokeHead.typeKind
-    if kind in InvocableTypeMagics:
+    if headTypeKind in InvocableTypeMagics:
       # magics that can be invoked
       dest.shrink typeStart
-      semMagicInvoke(c, dest, n, kind, info, invokeStart)
+      semMagicInvoke(c, dest, n, headTypeKind, info, invokeStart)
       return
     else:
       headErr = "cannot attempt to instantiate a non-type"
@@ -673,8 +683,9 @@ proc semInvokeImpl(c: var SemContext; dest: var TokenBuf; n: var Cursor;
     # so it becomes one error: the head's own if it has one, else `headErr`.
     var headBuf = createTokenBuf(8)
     if headPos < dest.len:
-      let head = readonlyCursorAt(dest, headPos)
+      var head = readonlyCursorAt(dest, headPos)
       if head.typeKind == ErrT: headBuf.addSubtree head
+      endRead head
     dest.shrink typeStart
     if headBuf.len > 0:
       dest.add headBuf
@@ -734,6 +745,7 @@ proc semInvokeImpl(c: var SemContext; dest: var TokenBuf; n: var Cursor;
         c.typeInstDecls.add targetSym
       var sub = createTokenBuf(30)
       subsGenericTypeFromArgs c, sub, info, instSuffix, headId, targetSym, decl, args
+      endRead args
       let oldScope = c.currentScope
       # move to top level scope:
       while c.currentScope.up != nil:
@@ -942,11 +954,12 @@ proc stripNilAnnotation(dest: var TokenBuf; minPos: int) =
   # line-info suffix tokens; `lastValueStart` finds the head.
   let start = lastValueStart(dest)
   if start >= minPos:
-    let last = readonlyCursorAt(dest, start)
-    if last.kind == TagLit and cursorJump(last) == 0:
-      let t = last.substructureKind
-      if t in {NotnilU, NilU, UncheckedU}:
-        dest.shrink start
+    var last = readonlyCursorAt(dest, start)
+    let isNilAnnot = last.kind == TagLit and cursorJump(last) == 0 and
+      last.substructureKind in {NotnilU, NilU, UncheckedU}
+    endRead last
+    if isNilAnnot:
+      dest.shrink start
 proc handleNotnilType(c: var SemContext; dest: var TokenBuf; nn: var Cursor; context: TypeDeclContext): bool =
   result = false
   let info = nn.info
@@ -958,13 +971,16 @@ proc handleNotnilType(c: var SemContext; dest: var TokenBuf; nn: var Cursor; con
   semLocalTypeImpl c, dest, n, context
   if n.exprKind == NilX:
     skip n
-    let nd = cursorAt(dest, before)
-    if nd.typeKind in {RefT, PtrT, PointerT, CstringT}:
+    var nd = cursorAt(dest, before)
+    let tk = nd.typeKind
+    let hasGen = tk notin {RefT, PtrT, PointerT, CstringT} and containsGenericParams(nd)
+    endRead nd
+    if tk in {RefT, PtrT, PointerT, CstringT}:
       dest.reopenLastTree before # reopen the pointer to patch its annotation
       stripNilAnnotation dest, before
       dest.addParPair NotnilU, info
       dest.addParRi()
-    elif containsGenericParams(nd):
+    elif hasGen:
       # keep as is, will be checked later after generic instantiation:
       dest.shrink before
       dest.addSubtree nn
@@ -1085,13 +1101,24 @@ proc handleNilableType(c: var SemContext; dest: var TokenBuf; nn: var Cursor; co
       skip n
       let before = dest.len
       semLocalTypeImpl c, dest, n, context
-      let nd = cursorAt(dest, before)
-      if nd.typeKind in {RefT, PtrT, PointerT, CstringT}:
+      var nd = cursorAt(dest, before)
+      let tk = nd.typeKind
+      var hasGen = false
+      var isPtrClass = false
+      var ptrClassBuf = initTokenBuf()
+      if tk notin {RefT, PtrT, PointerT, CstringT, ProctypeT, ItertypeT}:
+        hasGen = containsGenericParams(nd)
+        if not hasGen and nd.isPointerTypeClass:
+          isPtrClass = true
+          ptrClassBuf = createTokenBuf(8)
+          ptrClassBuf.addSubtree nd
+      endRead nd
+      if tk in {RefT, PtrT, PointerT, CstringT}:
         dest.reopenLastTree before # reopen the pointer to patch its annotation
         stripNilAnnotation dest, before
         dest.addParPair annotation, info
         dest.addParRi()
-      elif nd.typeKind in {ProctypeT, ItertypeT}:
+      elif tk in {ProctypeT, ItertypeT}:
         discard
         # Slot 0 of `(proctype <NilTag> ...)` is the nilability marker, and
         # `(itertype ...)` has the same head (doc/tags.md), so `nil iterator
@@ -1100,7 +1127,9 @@ proc handleNilableType(c: var SemContext; dest: var TokenBuf; nn: var Cursor; co
         # `semLocalTypeImpl` or a marker we now overwrite with `annotation`.
         # The head (and the placeholder dot) may carry line-info suffix
         # tokens, so step by tokenWidth, not by 1.
-        let nilTagPos = before + tokenWidth(readonlyCursorAt(dest, before))
+        var nilHead = readonlyCursorAt(dest, before)
+        let nilTagPos = before + tokenWidth(nilHead)
+        endRead nilHead
         if dest[nilTagPos].kind == DotToken:
           # replace dot with `(annotation)`. The tail is re-appended with
           # `addRaw` — it is an already-sealed span whose (elided) closes
@@ -1118,13 +1147,13 @@ proc handleNilableType(c: var SemContext; dest: var TokenBuf; nn: var Cursor; co
         elif dest[nilTagPos].kind == TagLit and
              dest[nilTagPos].substructureKind in {NotnilU, UncheckedU, NilU}:
           dest.retagAt(nilTagPos, annotation, info)
-      elif containsGenericParams(nd):
+      elif hasGen:
         # keep as is, will be checked later after generic instantiation:
         dest.shrink before
         dest.addSubtree nn
-      elif nd.isPointerTypeClass:
+      elif isPtrClass:
         dest.shrink before
-        dest.addSubtree nd
+        dest.addSubtree cursorAt(ptrClassBuf, 0)
       else:
         dest.shrink before
         c.buildErr dest, info, "`nil` only valid for a ptr/ref type"
@@ -1441,11 +1470,14 @@ proc semLocalTypeImpl*(c: var SemContext; dest: var TokenBuf; n: var Cursor;
         # Without the feature the annotation is required, as for proc types
         # (doc/language.md, "Closures").
         addImpliedPragma c, dest, beforePragmas, ClosureP, info
-      if readonlyCursorAt(dest, typeStart).typeKind == ProctypeT and
-          not hasCallConv(readonlyCursorAt(dest, beforePragmas)):
-        # `nimcall` is the default calling convention (doc/language.md): written
-        # out, so a proc type that spells it is the same tree as one that does not
-        addImpliedPragma c, dest, beforePragmas, Nimcall, info
+      if tk == ProctypeT:
+        var pCur = readonlyCursorAt(dest, beforePragmas)
+        let missingCC = not hasCallConv(pCur)
+        endRead pCur
+        if missingCC:
+          # `nimcall` is the default calling convention (doc/language.md): written
+          # out, so a proc type that spells it is the same tree as one that does not
+          addImpliedPragma c, dest, beforePragmas, Nimcall, info
       var hasNilSuffix = false
       if isTypeForm and not sourceIsNewLayout:
         var n2 = n
@@ -1463,7 +1495,7 @@ proc semLocalTypeImpl*(c: var SemContext; dest: var TokenBuf; n: var Cursor;
       c.closeScope()
       if hasNilSuffix:
         skip n
-      let varargsIter = readonlyCursorAt(dest, typeStart).typeKind == ItertypeT and crucial.hasVarargs.isValid
+      let varargsIter = tk == ItertypeT and crucial.hasVarargs.isValid
       if crucial.hasVarargs.isValid and not varargsIter:
         # while the routine tree is still open — see `addVarargsParameter`
         addVarargsParameter c, dest, beforeParams, crucial.hasVarargs

@@ -86,7 +86,7 @@ type
     journal: seq[InitJEntry]
     journaling: bool
 
-func initInits*(): Inits = Inits(s: initHashSet[SymId]())
+func initInits*(): Inits = Inits(s: default(HashSet[SymId]))
 func enableJournaling*(x: var Inits) {.inline.} = x.journaling = true
 
 func contains*(x: Inits; sym: SymId): bool {.inline.} = sym in x.s
@@ -120,7 +120,8 @@ func addedSince(x: Inits; cp: int): HashSet[SymId] =
   ## so a currently-present key added since `cp` is exactly a delta key — even
   ## if a nested branch added, dropped, then re-added it. Returned as a set (its
   ## members are unique and every caller wants membership tests).
-  result = initHashSet[SymId]()
+  result = default(HashSet[SymId])
+  if cp == x.journal.len: return
   for i in cp ..< x.journal.len:
     let e = x.journal[i]
     if e.op == ijAdd and e.sym in x.s:
@@ -212,21 +213,36 @@ proc setFactsTo(f: var Facts; cp: int; target: Facts) =
   ## Make `f` equal `target` *journaled* — roll back to `cp`, then add/remove
   ## only the cells that differ, so an enclosing checkpoint stays valid.
   f.rollbackTo cp
-  var want = initTable[(VarId, VarId), xint]()
-  for k in 0 ..< target.len:
-    let m = target[k]
-    want[(m.a, m.b)] = m.c
-  var i = 0
-  while i < f.len:
-    let cur = f[i]
-    let key = (cur.a, cur.b)
-    if key in want and want.getOrDefault(key) == cur.c:
-      want.del key
-      inc i
-    else:
-      removeFactAt(f, i)          # journaled removal; rechecks slot i
-  for key, cc in want:
-    f.add LeXplusC(a: key[0], b: key[1], c: cc)
+  if f.len == target.len:
+    var same = true
+    for k in 0 ..< f.len:
+      if f[k].a != target[k].a or f[k].b != target[k].b or f[k].c != target[k].c:
+        same = false
+        break
+    if same:
+      f.setNilsTo target
+      return
+  if target.len == 0:
+    while f.len > 0:
+      removeFactAt(f, 0)
+  else:
+    var want = initTable[(VarId, VarId), xint](16)
+    for k in 0 ..< target.len:
+      let m = target[k]
+      want[(m.a, m.b)] = m.c
+    let nan = createNaN()
+    var i = 0
+    while i < f.len:
+      let cur = f[i]
+      let key = (cur.a, cur.b)
+      let w = want.getOrDefault(key, nan)
+      if not w.isNaN and w == cur.c:
+        want.del key
+        inc i
+      else:
+        removeFactAt(f, i)          # journaled removal; rechecks slot i
+    for key, cc in want:
+      f.add LeXplusC(a: key[0], b: key[1], c: cc)
   f.setNilsTo target
 
 # --------------------------------------------------------------- flow state
@@ -284,13 +300,13 @@ func inclBorrows*(fs: var FlowState; bs: seq[BorrowInfo]) =
 func inheritInits*(dst: var FlowState; src: FlowState) =
   ## Seed `dst`'s init-set with `src`'s — used at a *closure* boundary so a
   ## captured outer local stays proven-initialized inside the nested body.
-  for s in src.inits.snapshot:
+  for s in src.inits.s:
     dst.inits.incl s
 
 proc joinSnap*(a, b: FlowSnap): FlowSnap =
   ## The lattice join (⊔): a var is initialized only if init on both sides, and
   ## a fact holds only if it holds on both (weakest common bound).
-  var inits = initHashSet[SymId]()
+  var inits = default(HashSet[SymId])
   # iterate the smaller set (a HashSet never shrinks its slot array, so sizing
   # the result off `.len` matters for large procs)
   if a.inits.len <= b.inits.len:
@@ -306,7 +322,7 @@ proc setTo*(fs: var FlowState; cp: FlowCp; snap: FlowSnap) =
   ## Journaled `fs := snap`, rolled back to `cp` first so the diff stays small.
   fs.inits.rollbackTo cp.initsCp
   var toDel: seq[SymId] = @[]
-  for k in fs.inits.snapshot:
+  for k in fs.inits.s:
     if k notin snap.inits: toDel.add k
   for k in toDel: fs.inits.excl k
   for k in snap.inits:
@@ -339,7 +355,7 @@ type
     thenDelta: seq[ExitJEntry]        ## the then-branch's net exit contributions
 
 func initFlowTracker*(): FlowTracker =
-  FlowTracker(live: true, exits: initTable[ExitKey[SymId], FlowSnap]())
+  FlowTracker(live: true, exits: default(Table[ExitKey[SymId], FlowSnap]))
 
 # ---- journaled `exits` access
 
@@ -454,17 +470,18 @@ func commitThen*(tr: var FlowTracker; fs: var FlowState; b: var Branch) =
     b.thenBorrows = fs.borrows.snapshot
   # distinct exit keys the then-branch touched, with their post-then values
   b.thenDelta = @[]
-  var seen = initHashSet[ExitKey[SymId]]()
-  var i = tr.journal.len - 1
-  while i >= b.ejcp:
-    let k = tr.journal[i].key
-    if not containsOrIncl(seen, k):
-      if k in tr.exits:
-        b.thenDelta.add ExitJEntry(key: k, had: true, old: getOrDefault(tr.exits, k))
-      else:
-        b.thenDelta.add ExitJEntry(key: k, had: false)
-    dec i
-  rollbackExits(tr, b.ejcp)
+  if tr.journal.len > b.ejcp:
+    var seen = default(HashSet[ExitKey[SymId]])
+    var i = tr.journal.len - 1
+    while i >= b.ejcp:
+      let k = tr.journal[i].key
+      if not containsOrIncl(seen, k):
+        if k in tr.exits:
+          b.thenDelta.add ExitJEntry(key: k, had: true, old: getOrDefault(tr.exits, k))
+        else:
+          b.thenDelta.add ExitJEntry(key: k, had: false)
+      dec i
+    rollbackExits(tr, b.ejcp)
   # roll the state back to the baseline the then-branch started from
   fs.rollbackTo b.cp
   tr.live = b.baseLive
@@ -482,11 +499,14 @@ proc mergeBranches*(tr: var FlowTracker; fs: var FlowState; b: Branch) =
   let elseLive = tr.live
   if b.thenLive and elseLive:
     # merged init-set = baseline + (thenDelta ∩ elseDelta); merged facts = ⊔.
-    let elseDelta = fs.inits.addedSince(b.cp.initsCp)
     let mergedFacts = join(b.thenFacts, fs.facts)
-    fs.inits.rollbackTo b.cp.initsCp
-    for k in elseDelta:
-      if k in b.thenInits: fs.inits.incl k
+    if b.thenInits.len > 0:
+      let elseDelta = fs.inits.addedSince(b.cp.initsCp)
+      fs.inits.rollbackTo b.cp.initsCp
+      for k in elseDelta:
+        if k in b.thenInits: fs.inits.incl k
+    else:
+      fs.inits.rollbackTo b.cp.initsCp
     setFactsTo(fs.facts, b.cp.factsCp, mergedFacts)
     fs.inclBorrows b.thenBorrows   # `fs` holds the else-branch's borrows
     tr.live = true

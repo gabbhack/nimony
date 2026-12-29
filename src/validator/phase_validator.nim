@@ -34,9 +34,20 @@ const
   rawTagsMd = staticRead("../../doc/tags.md")
   ## The grammar for Nimony/Leng tags; single source of truth.
 
-let
-  grammar* = parseTagsMdFromString(rawTagsMd)
-    ## Parsed form of `doc/tags.md`.
+var
+  grammarLoaded = false
+  grammarCache: TagGrammar
+    ## Lazily parsed form of `doc/tags.md`.
+
+proc ensureGrammar() =
+  if not grammarLoaded:
+    grammarCache = parseTagsMdFromString(rawTagsMd)
+    grammarLoaded = true
+
+proc grammar*(): lent TagGrammar =
+  ## Lazily parsed form of `doc/tags.md`.
+  ensureGrammar()
+  grammarCache
 
 # ---------------------------------------------------------------------------
 # Phase description
@@ -393,8 +404,8 @@ proc checkParLe(ctx: var ValidatorCtx; c: var Cursor;
     let isPragmaKind = rawTagIsNimonyPragma(raw) or rawTagIsLengPragma(raw)
     if matchesPragmaContext(tag, kinds, isPragmaKind):
       matched = true
-  if not matched and tag in grammar:
-    for form in grammar[tag]:
+  if not matched and tag in grammarCache:
+    for form in grammarCache[tag]:
       let errs = tryMatchSpec(kinds, form)
       if errs.len == 0:
         matched = true
@@ -432,6 +443,7 @@ proc validate*(buf: var TokenBuf; phase: Phase;
                maxViolations = 200): seq[Violation] =
   ## Validate `buf` against `phase`. `buf` must hold a single rooted tree
   ## (conventionally `(stmts ...)`). Returns all violations found.
+  ensureGrammar()
   var ctx = ValidatorCtx(phase: phase, maxViolations: maxViolations)
   var c = beginRead(buf)
   let info = c.info

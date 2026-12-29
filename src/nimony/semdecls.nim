@@ -1003,7 +1003,9 @@ proc semEnumField(c: var SemContext; dest: var TokenBuf; n: var Cursor; state: v
 
     if n.isDotToken:
       # empty value
-      let info = readonlyCursorAt(dest, declStart).info
+      var declCur = readonlyCursorAt(dest, declStart)
+      let info = declCur.info
+      endRead declCur
       dest.addParLe(TupX, info)
       c.addXint dest, state.thisValue, info
       dest.addStrLit(delayed.lit, info)
@@ -2390,25 +2392,40 @@ proc markHasView(c: var SemContext; dest: var TokenBuf; declStart, typeStart: in
   ## instance is decided here too, as whether `Option[T]` holds a view depends
   ## on `T`. The inner object of a `ref object` lives on the heap and is not
   ## checked.
-  let body = readonlyCursorAt(dest, typeStart)
+  var body = readonlyCursorAt(dest, typeStart)
   if body.typeKind notin {ObjectT, DistinctT} or c.refObjOwners.hasKey(sym):
+    endRead body
     return
-  var pragmasPos = declStart + tokenWidth(readonlyCursorAt(dest, declStart))
+  var declCur = readonlyCursorAt(dest, declStart)
+  var pragmasPos = declStart + tokenWidth(declCur)
+  endRead declCur
   for i in 0 ..< 3: # name, export marker, generic params
-    pragmasPos += subtreeWidth(readonlyCursorAt(dest, pragmasPos))
-  let pragmas = readonlyCursorAt(dest, pragmasPos)
-  if hasPragma(pragmas, ViewP) or hasPragma(pragmas, HasViewP): return
+    var slotCur = readonlyCursorAt(dest, pragmasPos)
+    pragmasPos += subtreeWidth(slotCur)
+    endRead slotCur
+  var pragmas = readonlyCursorAt(dest, pragmasPos)
+  if hasPragma(pragmas, ViewP) or hasPragma(pragmas, HasViewP):
+    endRead pragmas
+    endRead body
+    return
   var visited = initHashSet[SymId]()
-  if not holdsByValue(body, SymId(0), visited): return
+  if not holdsByValue(body, SymId(0), visited):
+    endRead pragmas
+    endRead body
+    return
+  let bodyInfo = body.info
   var newPragmas = createTokenBuf(8)
   if pragmas.isDotToken:
-    newPragmas.addParLe(PragmasU, body.info)
+    newPragmas.addParLe(PragmasU, bodyInfo)
   else:
     newPragmas.addParLe(PragmasU, pragmas.info)
     var p = sub(pragmas)
     while p.hasMore:
       newPragmas.takeTree p
-  newPragmas.addParLe(HasViewP, body.info)
+    endRead p
+  endRead pragmas
+  endRead body
+  newPragmas.addParLe(HasViewP, bodyInfo)
   newPragmas.addParRi()
   newPragmas.addParRi()
   dest.replace cursorAt(newPragmas, 0), pragmasPos

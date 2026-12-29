@@ -28,7 +28,7 @@ import nimony_model, symtabs, builtintypes, decls, programs, sigmatch, conceptca
   semos, langmodes, derefs, vtables_frontend,
   contracts_fir, exprexec, semimport, module_plugins, sem, templates, typeprops
 import ".." / finalir / finalir
-when not defined(nimony):
+when not defined(nimony) and defined(validatePasses) and not defined(skipPostSemValidator):
   import ".." / validator / phase_validator
 
 type
@@ -222,7 +222,10 @@ proc writeOutput(c: var SemContext; dest: var TokenBuf; outfile: string) =
   # absolute in a stdlib module's `.s.nif`, which builds started from any
   # directory share (`semos.inStdcache`).
   if c.importedModules.len != 0:
-    let shared = inStdcache(c.g.config, getFile(readonlyCursorAt(dest, 0).info))
+    var rootCur = readonlyCursorAt(dest, 0)
+    let shared = inStdcache(c.g.config, getFile(rootCur.info))
+    let headWidth = tokenWidth(rootCur)
+    endRead rootCur
     let curWorkDir = onRaiseQuit os.getCurrentDir()
     var importBuf = createTokenBuf(c.importedModules.len * 5 + 2)
     importBuf.addParLe ImportS, NoLineInfo
@@ -237,7 +240,7 @@ proc writeOutput(c: var SemContext; dest: var TokenBuf; outfile: string) =
           importBuf.addStrLit toUnixPath(if shared: abs else: abs.toRelativePath(curWorkDir))
     importBuf.addParRi()
     # after the (stmts tag — including its line-info suffix tokens
-    dest.insert importBuf, tokenWidth(readonlyCursorAt(dest, 0))
+    dest.insert importBuf, headWidth
     # a small module's `(stmts` is sealed; the insert cannot widen it itself:
     widenSealed dest, 0, importBuf.len
   onRaiseQuit writeFile(dest, outfile)
@@ -247,7 +250,7 @@ proc writeOutput(c: var SemContext; dest: var TokenBuf; outfile: string) =
     exportBuf: buildIndexExports(c),
     importedChecksums: importedChecksums(c))
   initProcSections(c, sections)
-  onRaiseQuit createIndex(outfile, root, true, sections)
+  onRaiseQuit createIndex(outfile, dest, root, true, sections)
   writeNewDepsFile c, outfile
 
 proc phaseX(c: var SemContext; dest: var TokenBuf; n: Cursor; x: SemPhase) =
@@ -499,10 +502,10 @@ proc reorderInnerGenericInstances(c: SemContext; dest: var TokenBuf) =
           let originPos = findOrigin(dest, origin)
           assert originPos > 0
 
-          let procDecl = cursorAt(dest, headPos)
-          var n = procDecl
+          var n = cursorAt(dest, headPos)
           skip n
-          let procLen = cursorToPosition(dest,n) - headPos
+          let procLen = cursorToPosition(dest, n) - headPos
+          endRead n
 
           # Extract the procedure declaration
           var procBuf = createTokenBuf(procLen)
@@ -786,12 +789,11 @@ proc maybeValidatePostSem(dest: var TokenBuf; moduleName: string) =
   ## Validate that `dest` conforms to the published subset of `doc/tags.md`:
   ## the post-sem vocabulary plus the Final IR's control flow.
   ## Reports violations on stderr and aborts with a non-zero exit status so
-  ## that drift from the spec is a hard error. Active by default in host-Nim
-  ## builds; nimony's own bootstrap build skips this until the validator
-  ## (`phase_validator.nim` / `tags_grammar.nim`) compiles under nimony.
-  ## `-d:skipPostSemValidator` opts out (used by Windows CI — see hastur's
-  ## `validatePassesFlag`).
-  when not defined(nimony) and not defined(skipPostSemValidator):
+  ## that drift from the spec is a hard error. Active when built with
+  ## `-d:validatePasses` (enabled on CI and via `NIMONY_VALIDATE=1` — see
+  ## hastur's `validatePassesFlag`); nimony's own bootstrap build and
+  ## `-d:skipPostSemValidator` skip it.
+  when not defined(nimony) and defined(validatePasses) and not defined(skipPostSemValidator):
     let phase = postFinalIrPhase()
     let violations = validate(dest, phase)
     if violations.len > 0:
