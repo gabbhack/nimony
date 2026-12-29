@@ -1566,9 +1566,17 @@ proc `[]=`*(b: var TokenBuf; i: int; v: NifToken) {.inline.} =
   assert i >= 0 and i < b.len
   b.data[i] = v
 
+when defined(prepMutStats):
+  var
+    cowFastCount*: int
+    cowSlowCount*: int
+    cowSlowBytes*: int
+
 proc prepareMutation*(b: var TokenBuf) {.inline.} =
   if b.owner != nil:
     if b.owner.rc == 1:
+      when defined(prepMutStats):
+        inc cowFastCount
       # Reclaim the owner header; b.data keeps its allocation. Detach
       # data first so decRcAndFree's data-dealloc path doesn't free
       # what the TokenBuf is about to keep using.
@@ -1576,6 +1584,9 @@ proc prepareMutation*(b: var TokenBuf) {.inline.} =
       decRcAndFree(b.owner)
       b.owner = nil
     else:
+      when defined(prepMutStats):
+        inc cowSlowCount
+        cowSlowBytes += sizeof(NifToken) * b.len
       # `max(.., 1)`: never `alloc(0)` — see `createTokenBuf`. A borrowed
       # zero-token block (`adoptForeignTokens(_, 0)`) reaches this with cap 0.
       let newData = cast[Storage](alloc(sizeof(NifToken) * max(b.cap, 1)))
