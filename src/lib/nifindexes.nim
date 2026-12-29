@@ -97,6 +97,7 @@ proc processDeclForChecksum(dest: var Sha1State; n: var Cursor) =
 proc processForChecksum(dest: var Sha1State; content: var TokenBuf) =
   var n = beginRead(content)
   processDeclForChecksum(dest, n)
+  endRead(n)
 
 type
   HookIndexEntry* = object
@@ -139,7 +140,15 @@ proc getSymbolSection(tag: TagId; values: seq[(SymId, SymId)]): TokenBuf =
 
   result.addParRi()
 
-proc createIndex*(infile: string; root: NifLineInfo; buildChecksum: bool; sections: IndexSections) {.canRaise.} =
+proc computeIndexChecksum(buf: var TokenBuf; importedChecksums: seq[string]): string =
+  var checksum = newSha1State()
+  processForChecksum(checksum, buf)
+  for cs in importedChecksums:
+    checksum.update cs
+  let final = SecureHash checksum.finalize()
+  result = $final
+
+proc writeIndex(infile: string; sections: IndexSections; checksumStr: string) {.canRaise.} =
   # Mirror the doc-mode cache split: `foo.sc.nif` → `foo.sc.idx.nif`, the regular
   # `foo.s.nif` → `foo.s.idx.nif`. Keeps both populations valid in parallel.
   let isDocMode = infile.endsWith(".sc.nif")
@@ -167,20 +176,8 @@ proc createIndex*(infile: string; root: NifLineInfo; buildChecksum: bool; sectio
     content.add toString(initBuf)
     content.add "\n"
 
-  if buildChecksum:
-    var r = nifreader.open(infile)
-    var buf = createTokenBuf()
-    nifcoreparse.parse(r, buf)
-    # Close eagerly: the reader mmaps `infile`, and a leaked mapping keeps the
-    # file locked on Windows — a later rewrite of the same file (e.g. repeated
-    # `runEval` const folds writing the same tco<hash>.p.nif) then fails.
-    nifreader.close(r)
-    var checksum = newSha1State()
-    processForChecksum(checksum, buf)
-    for cs in sections.importedChecksums:
-      checksum.update cs
-    let final = SecureHash checksum.finalize()
-    content.add "(checksum \"" & $final & "\")"
+  if checksumStr.len > 0:
+    content.add "(checksum \"" & checksumStr & "\")"
   content.add "\n)\n"
   # The module's interface file (doc/internals/ic.md): importers' nimsem and
   # hexer depend on this file, not on `.s.nif`. When a module's interface and
@@ -192,6 +189,27 @@ proc createIndex*(infile: string; root: NifLineInfo; buildChecksum: bool; sectio
   let existingContent = try: vfsRead(indexName) except: ""
   if existingContent != content:
     vfsWrite(indexName, content)
+
+proc createIndex*(infile: string; buf: var TokenBuf; root: NifLineInfo;
+                  buildChecksum: bool; sections: IndexSections) {.canRaise.} =
+  ## Like `createIndex(infile, ...)` but hashes the in-memory `buf` directly
+  ## instead of mmapping and re-parsing `infile` from disk.
+  let cs = if buildChecksum: computeIndexChecksum(buf, sections.importedChecksums) else: ""
+  writeIndex(infile, sections, cs)
+
+proc createIndex*(infile: string; root: NifLineInfo; buildChecksum: bool;
+                  sections: IndexSections) {.canRaise.} =
+  var cs = ""
+  if buildChecksum:
+    var r = nifreader.open(infile)
+    var buf = createTokenBuf()
+    nifcoreparse.parse(r, buf)
+    # Close eagerly: the reader mmaps `infile`, and a leaked mapping keeps the
+    # file locked on Windows — a later rewrite of the same file (e.g. repeated
+    # `runEval` const folds writing the same tco<hash>.p.nif) then fails.
+    nifreader.close(r)
+    cs = computeIndexChecksum(buf, sections.importedChecksums)
+  writeIndex(infile, sections, cs)
 
 proc createIndex*(infile: string; buildChecksum: bool; root: NifLineInfo) {.canRaise.} =
   createIndex(infile, root, buildChecksum, IndexSections())

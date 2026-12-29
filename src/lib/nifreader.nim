@@ -252,6 +252,15 @@ func needsDecoding*(t: ExpandedToken): bool {.inline.} =
   ## building a string at all.
   TokenHasEscapes in t.flags or TokenHasModuleSuffixExpansion in t.flags
 
+func hasModuleSuffixExpansion*(t: ExpandedToken): bool {.inline.} =
+  TokenHasModuleSuffixExpansion in t.flags
+
+func filenameNeedsDecoding*(t: ExpandedToken): bool {.inline.} =
+  FilenameHasEscapes in t.flags
+
+func commentNeedsDecoding*(t: ExpandedToken): bool {.inline.} =
+  CommentHasEscapes in t.flags
+
 func decodeComment*(t: ExpandedToken): string =
   ## Decode the captured `#…#` comment, expanding `\HH` escapes. Returns "" if
   ## no comment is attached.

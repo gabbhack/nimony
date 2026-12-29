@@ -1828,10 +1828,11 @@ proc maybeInlineMagic(c: var SemContext; dest: var TokenBuf; res: LoadResult): b
 proc exprToType(c: var SemContext; dest: var TokenBuf; exprType: Cursor; start: int; context: TypeDeclContext; info: NifLineInfo) =
   case exprType.typeKind
   of TypedescT:
-    let named = readonlyCursorAt(dest, start)
+    var named = readonlyCursorAt(dest, start)
     if named.isSymbol and c.inlinedAlias == NoSymId and
         c.templCallInfos.len == c.inlinedAliasDepth:
       c.inlinedAlias = named.symId
+    endRead named
     dest.shrink start
     var base = exprType
     base = sub(base)
@@ -1865,10 +1866,15 @@ proc semTypeExpr(c: var SemContext; dest: var TokenBuf; n: var Cursor; context: 
   semExpr c, dest, it
   n = it.n
   if context == AllowValues:
-    let emitted = cursorAt(dest, start)
+    var emitted = cursorAt(dest, start)
+    var hasVal = false
+    var buf = initTokenBuf()
     if emitted.exprKind == ExprX and isPureTypeValueExpr(emitted):
-      var buf = createTokenBuf(4)
+      hasVal = true
+      buf = createTokenBuf(4)
       buf.addSubtree typeValueExpr(emitted)
+    endRead emitted
+    if hasVal:
       dest.replace cursorAt(buf, 0), start
   exprToType c, dest, it.typ, start, context, info
   swap c.phase, phase
@@ -2063,6 +2069,7 @@ proc addImpliedPragma[T: PragmaKind | CallConv](c: var SemContext; dest: var Tok
     n = sub(n)
     while n.hasMore: skip n
     let insertPos = cursorToPosition(dest, n)
+    endRead n
     let before = dest.len
     dest.insert pragmaBuf, insertPos
     widenSealed(dest, pragmasAt, dest.len - before)
@@ -2150,12 +2157,14 @@ proc addVarargsParameter(c: var SemContext; dest: var TokenBuf; paramsAt: int; i
           let lit = takeIdent(n)
           if lit != StrId(0) and pool.strings[lit] == vanon:
             # already added:
+            endRead n
             return
           while n.hasMore: skip n
           n = paramStart; skip n
         else:
           break
       let insertPos = cursorToPosition(dest, n)
+      endRead n
       let before = dest.len
       # Not `insert fromBuffer(...)`: the raw array is unsealed, and the
       # Cursor overload splices `subtreeWidth(src)` tokens of a *sealed* subtree.
@@ -2164,6 +2173,8 @@ proc addVarargsParameter(c: var SemContext; dest: var TokenBuf; paramsAt: int; i
       # the params tree is already sealed; widen its jump by the growth
       # (no-op in classic mode where `jump` is always MaxJump):
       widenSealed(dest, paramsAt, dest.len - before)
+    else:
+      endRead n
 include semtypes
 
 proc semTypeof(c: var SemContext; dest: var TokenBuf; it: var Item) =
@@ -2338,9 +2349,13 @@ proc semExprSym(c: var SemContext; dest: var TokenBuf; it: var Item; s: Sym; sta
       if typeKind(expected) != AutoT:
         # e.g. an enum field in a `case` branch, or an overloaded routine
         # where a proc type is expected
-        matchedSym = tryNarrowChoice(addr c, cursorAt(dest, start), expected)
+        var choiceCur = cursorAt(dest, start)
+        matchedSym = tryNarrowChoice(addr c, choiceCur, expected)
+        endRead choiceCur
       if matchedSym != SymId(0):
-        let info = readonlyCursorAt(dest, start).info
+        var infoCur = readonlyCursorAt(dest, start)
+        let info = infoCur.info
+        endRead infoCur
         dest.shrink start
         # The narrowed routine is emitted bare; a closure expectation still
         # needs the `toClosure` conversion a direct argument would get.
@@ -2358,8 +2373,12 @@ proc semExprSym(c: var SemContext; dest: var TokenBuf; it: var Item; s: Sym; sta
         # scope beats an outer one and the module's own declaration beats an
         # imported one (`Scope` is a subtype of `ImportScope`). Candidates are
         # emitted nearest-first, so that is the first one.
-        let info = readonlyCursorAt(dest, start).info
-        let sym = childCursor(readonlyCursorAt(dest, start)).symId
+        var startCur = readonlyCursorAt(dest, start)
+        let info = startCur.info
+        var firstChild = childCursor(startCur)
+        let sym = firstChild.symId
+        endRead firstChild
+        endRead startCur
         dest.shrink start
         dest.addSymUse(sym, info)
         semExprSym c, dest, it, fetchSym(c, sym), start, flags
@@ -2370,7 +2389,9 @@ proc semExprSym(c: var SemContext; dest: var TokenBuf; it: var Item; s: Sym; sta
         # slot the name was in -- a parameter's default value, say, which
         # phase 3 then walked past its end
         var orig = createTokenBuf(4)
-        orig.addSubtree readonlyCursorAt(dest, start)
+        var startCur = readonlyCursorAt(dest, start)
+        orig.addSubtree startCur
+        endRead startCur
         dest.shrink start
         let choice = cursorAt(orig, 0)
         c.buildErr dest, choice.info, "ambiguous identifier", choice
@@ -2379,7 +2400,9 @@ proc semExprSym(c: var SemContext; dest: var TokenBuf; it: var Item; s: Sym; sta
     it.typ = c.types.autoType
   elif s.kind in {TypeY, TypevarY}:
     let typeStart = dest.len
-    let info = readonlyCursorAt(dest, dest.len-1).info
+    var infoCur = readonlyCursorAt(dest, dest.len-1)
+    let info = infoCur.info
+    endRead infoCur
     dest.buildTree TypedescT, info:
       let symStart = dest.len
       dest.addSymUse(s.name, info)
@@ -3033,7 +3056,9 @@ proc semWhenImpl(c: var SemContext; dest: var TokenBuf; it: var Item; mode: When
       swap c.phase, phase
       semConstBoolExpr c, dest, it.n, allowUnresolved = c.inGenericDefinition > 0
       swap c.phase, phase
-      let condValue = cursorAt(dest, condStart).exprKind
+      var condCur = cursorAt(dest, condStart)
+      let condValue = condCur.exprKind
+      endRead condCur
       if not leaveUnresolved:
         if condValue == TrueX:
           dest.shrink start
@@ -4524,7 +4549,7 @@ proc semNil(c: var SemContext; dest: var TokenBuf; it: var Item) =
   let t = typeForNil(it.typ)
   if not cursorIsNil(t) and beforeExpr < dest.len:
     var lit = cursorAt(dest, beforeExpr)
-    if lit.exprKind == NilX and not lit.childCursor.hasMore:
+    if lit.exprKind == NilX and cursorJump(lit) == 0:
       var typed = createTokenBuf(8)
       typed.addParLe(NilX, lit.info)
       typed.addSubtree t
@@ -6446,7 +6471,9 @@ proc semTupAt(c: var SemContext; dest: var TokenBuf; it: var Item) =
   let idxStart = dest.len
   let idxInfo = idx.info
   semConstIntExpr c, dest, idx, c.phase
-  var idxValue = evalOrdinal(c, cursorAt(dest, idxStart))
+  var idxCur = cursorAt(dest, idxStart)
+  var idxValue = evalOrdinal(c, idxCur)
+  endRead idxCur
   it.n = idx
   let zero = createXint(0'i64)
   if idxValue.isNaN or idxValue < zero:
@@ -6838,6 +6865,7 @@ proc semDconv(c: var SemContext; dest: var TokenBuf; it: var Item) =
       var arg = Item(n: cursorAt(dest, beforeArg), typ: srcBase)
       var m = createMatch(addr c)
       typematch m, destBase, arg
+      endRead arg.n
       if m.err:
         when defined(debug):
           shrink dest, beforeExpr

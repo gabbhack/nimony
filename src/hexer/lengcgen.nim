@@ -157,7 +157,7 @@ type
 
 proc parsePragmas(c: var EContext; dest: var TokenBuf; n: var Cursor): CollectedPragmas
 
-proc instrParams(n: Cursor): Cursor =
+proc instrParams(c: var EContext; n: Cursor): Cursor =
   ## The parameters of the instruction or intrinsic a call-shaped node calls,
   ## or nil for an ordinary call. Whether something costs an ABI call must be
   ## answerable downstream from the tag alone — with no symbol resolution and
@@ -167,17 +167,21 @@ proc instrParams(n: Cursor): Cursor =
   if n.isTagLit:
     let callee = sub(n)
     if callee.kind == Symbol:
-      let res = tryLoadSym(callee.symId)
+      let sym = callee.symId
+      if c.instrParamsCache.hasKey(sym):
+        return c.instrParamsCache.getOrQuit(sym)
+      let res = tryLoadSym(sym)
       if res.status == LacksNothing and res.decl.symKind.isRoutine:
         let r = asRoutine(res.decl, SkipExclBody)
         if hasPragma(r.pragmas, InstructionP) or hasPragma(r.pragmas, IntrinsicP):
           result = r.params
+      c.instrParamsCache[sym] = result
 
 proc trApplication(c: var EContext; dest: var TokenBuf; n: var Cursor) =
   ## `(call …)` / `(instr …)`. An instruction's `var` operand is the location,
   ## spelled `(haddr L)`; one that is a pointer already (a `var` parameter, a
   ## call that returns `var T`) stands for the location it points to.
-  var params = instrParams(n)
+  var params = instrParams(c, n)
   let isInstr = not cursorIsNil(params)
   dest.addParLe((if isInstr: "instr" else: "call"), n.info)
   n.into:

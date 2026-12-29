@@ -22,12 +22,21 @@ import ".." / lib / symparser
 from ".." / lib / nifcoreparse import nil
 
 type
-  ModuleAnalysis* = object
-    uses*: Table[SymId, HashSet[SymId]]
-    roots*: HashSet[SymId]
-    offers*: HashSet[SymId] # generic instances that are offered by this module
+  BuildAnalysis = object
+    uses: Table[SymId, HashSet[SymId]]
+    roots: HashSet[SymId]
+    offers: HashSet[SymId] # generic instances that are offered by this module
 
-proc tr(n: var Cursor; a: var ModuleAnalysis; owner: SymId) =
+  DepSlice* = object
+    first*, count*: int32
+
+  ModuleAnalysis* = object
+    usesRange*: Table[SymId, DepSlice]
+    useDeps*: seq[SymId]
+    roots*: seq[SymId]
+    offers*: seq[SymId] # generic instances that are offered by this module
+
+proc tr(n: var Cursor; a: var BuildAnalysis; owner: SymId) =
   case n.kind
   of TagLit:
     case n.stmtKind
@@ -111,7 +120,7 @@ proc addSymList(dest: var TokenBuf; tag: string; syms: HashSet[SymId]) =
   for s in sortedSyms(syms): dest.addSymUse s
   dest.addParRi()
 
-proc addDceSection(dest: var TokenBuf; a: ModuleAnalysis) =
+proc addDceSection(dest: var TokenBuf; a: BuildAnalysis) =
   ## `(dce (roots …) (uses owner dep…)* (offers …))`. No line info: the
   ## section describes symbols, not source positions, and the bytes it does
   ## not write are bytes that cannot shift.
@@ -138,7 +147,7 @@ proc withDceSection*(buf: var TokenBuf): TokenBuf =
   ## second write per module for information the reader can reach by parsing
   ## one subtree.
   var probe = beginRead(buf)
-  var a = ModuleAnalysis()
+  var a = BuildAnalysis()
   tr probe, a, SymId(0)
 
   result = createTokenBuf(buf.len + 64)
@@ -158,12 +167,17 @@ proc readModuleAnalysis*(infile: string): ModuleAnalysis =
   discard nifreader.processDirectives(r)
   var tok = default(nifreader.ExpandedToken)
   nifreader.next(r, tok)                        # `(stmts`
-  var buf = createTokenBuf(64)
+  var buf = createTokenBuf(256)
   if tok.tk == ParLe:
     nifcoreparse.parse(r, buf)                  # one subtree: `(dce …)`
   nifreader.close(r)
 
-  result = ModuleAnalysis()
+  result = ModuleAnalysis(
+    usesRange: initTable[SymId, DepSlice](),
+    useDeps: newSeqOfCap[SymId](buf.len div 2),
+    roots: newSeq[SymId](0),
+    offers: newSeq[SymId](0)
+  )
   var n = beginRead(buf)
   if not (n.isTagLit and n.cursorTagId == globalTags.registerTag(dceName)):
     # The only way to get here is a cache an older hexer filled, which wrote
@@ -181,26 +195,28 @@ proc readModuleAnalysis*(infile: string): ModuleAnalysis =
         n.into:                                 # (roots ...)
           while n.hasMore:
             if n.kind == Symbol:
-              result.roots.incl(n.symId)
+              result.roots.add(n.symId)
               skip n
             else:
               raiseAssert infile & ": expected Symbol"
       elif n.cursorTagId == depTag:
         n.into:                                 # (uses ...)
           let key = n.symId
-          result.uses[key] = initHashSet[SymId]()
           skip n
+          let first = result.useDeps.len.int32
           while n.hasMore:
             if n.kind == Symbol:
-              result.uses.getOrQuit(key).incl(n.symId)
+              result.useDeps.add(n.symId)
               skip n
             else:
               raiseAssert infile & ": expected Symbol"
+          result.usesRange[key] = DepSlice(first: first,
+            count: result.useDeps.len.int32 - first)
       elif n.cursorTagId == offerTag:
         n.into:                                 # (offers ...)
           while n.hasMore:
             if n.kind == Symbol:
-              result.offers.incl(n.symId)
+              result.offers.add(n.symId)
               skip n
             else:
               raiseAssert infile & ": expected Symbol"

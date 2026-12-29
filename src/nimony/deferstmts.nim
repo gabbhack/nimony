@@ -247,6 +247,7 @@ proc transformDefer*(dest: var TokenBuf; procBody: int) =
       trStmt c, buf, n
   wrapScopeDefers(c, buf, 0, topInfo)
   buf.addParRi()
+  endRead n
 
   dest.shrink procBody
   var bc = beginRead(buf)

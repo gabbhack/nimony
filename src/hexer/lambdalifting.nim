@@ -173,6 +173,9 @@ type
     raisesLowered: HashSet[SymId]
       ## The procs `transformClosureIter` cut a `.closure` iterator into. Their
       ## exceptions were lowered before the cut, so the eraiser skips them.
+    typeChanged: bool
+      ## Set during `treType` whenever pass 2 actually rewrites part of a `TypeS`
+      ## body, so unchanged types skip `programs.publish`.
     pendingIterSigs: seq[(SymId, TokenBuf)]
       ## Rewritten `.closure` iter signatures, snapshotted by
       ## `transformClosureIter` while `shouldPublish` offsets still
@@ -1398,6 +1401,8 @@ proc treTypeParam(c: var Context; dest: var TokenBuf; n: var Cursor) =
   ## written out (an env field's type, after the captured locals moved).
   copyInto dest, n:
     for i in 0..3: tre c, dest, n # name, export marker, pragmas, type
+    if n.kind != DotToken:
+      c.typeChanged = true
     skip n
     dest.addDotToken()
 
@@ -1494,6 +1499,7 @@ proc treProcType(c: var Context; dest: var TokenBuf; n: var Cursor) =
     # duplifier/destroyer time and hooks line up with cps's wrapper-proc
     # emission. `.closure` and `.passive` iters share the same tuple shape;
     # they differ only at the cps trampoline level.
+    c.typeChanged = true
     emitIterTupleTypeFromParams(dest, n, n.info)
   elif isClosure(n):
     # The type is really a `(closureTuple fn env)`. `toProcType` below is the
@@ -1502,6 +1508,7 @@ proc treProcType(c: var Context; dest: var TokenBuf; n: var Cursor) =
     # values cannot drift apart. `closuretypes.addClosureTuple` is the third
     # producer of this shape, for foreign decls this pass never walks; it has
     # to match token for token.
+    c.typeChanged = true
     let info = n.info
     copyIntoKind dest, ClosureTupleT, info:
       toProcType c, dest, n
@@ -2088,91 +2095,91 @@ proc treToClosure(c: var Context; dest: var TokenBuf; n: var Cursor) =
   n.into:
     nonClosureToClosure c, dest, n, origTyp, info
 
+proc emitLocalOrTake(c: var Context; dest: var TokenBuf; n: var Cursor; info: NifLineInfo) =
+  if c.currentProc.localToEnv.len > 0:
+    let repWith = c.currentProc.localToEnv.getOrDefault((c.currentProc.env.typ, n.symId))
+    if repWith.field != SymId(0):
+      # For an EnvIsLocal stack env, `typedEnv` returns the env
+      # object directly — deref-ing it is a type error NIFC rejects.
+      # A heap env (ref) needs the deref, and so does EnvIsParam with
+      # a stack env: there typedEnv yields `(cast (ptr EnvT) ep)` — a
+      # pointer either way (mirrors `treLocal`'s branch).
+      c.typeChanged = true
+      dest.copyIntoKind DotX, info:
+        if c.currentProc.env.needsHeap or c.currentProc.env.mode == EnvIsParam:
+          dest.copyIntoKind DerefX, info:
+            dest.typedEnv info, c.currentProc.env
+        else:
+          dest.typedEnv info, c.currentProc.env
+        dest.addSymUse repWith.field, info
+      inc n, SkipExpr
+      return
+  if c.currentProc.raisingLoopVars.len > 0 and c.currentProc.raisingLoopVars.contains(n.symId):
+    # a raising closure iterator's loop variable, see `treLocal`
+    c.typeChanged = true
+    dest.copyIntoKind TupatX, info:
+      dest.addSymUse n.symId, info
+      dest.addIntLit 1, info
+    inc n, SkipExpr
+  else:
+    takeTree dest, n
+
 proc tre(c: var Context; dest: var TokenBuf; n: var Cursor) =
   case n.kind
   of Symbol:
-    # is this the usage of a proc symbol that is a closure? If so,
-    # turn it into a `(fn, env)` tuple and generate the environment.
-    let origTyp = c.typeCache.getType(n, {SkipAliases})
+    # Fast path: locals/params/results/cursors can never be routines, methods, or
+    # closure iterators — skip `getType` and `tryLoadSym` completely.
     let info = n.info
-    if isClosureIterSym(n.symId):
-      # Closure iter sym used as a value — emit the wrapper-shape
-      # iter-value tuple. Lambdalifting owns `.closure` iter
-      # transformation (state machine + wrapper generated in
-      # `transformClosureIter`), so the iter sym refers to the
-      # state-machine entry (5 params: a, b, this, result, caller),
-      # not a callable matching the tuple's declared type. The
-      # wrapper sym (`iter.init.<mod>`) matches the declared 4-param
-      # wrapper proctype; emit that directly.
-      #
-      # Pre-publish a placeholder signature for the wrapper so
-      # downstream passes (eraiser / duplifier / destroyer) can
-      # resolve its type before cps would have generated it.
-      #
-      # Env slot: eagerly allocate `(newobj (ref CoroType))` so the
-      # iter value owns its frame. Each evaluation of an iter-sym at
-      # a value position creates an independent frame. The wrapper's
-      # `caller.env != nil` reuse branch detects on first call (via
-      # `this.callee == nil`) that this is a fresh frame and inits
-      # it; subsequent calls dispatch via the resume slot
-      # (`caller.fn`). This is Nim's shared-state semantics:
-      # `let g = countup(1, 5); for x in g(): if x == 3: break; for x
-      # in g(): echo x` resumes at 4 instead of restarting at 1.
-      # The frame is wrapped in `(cast (ref RootObj) …)` because the
-      # tuple slot's declared type is `(ref RootObj)` — Nim's real
-      # `RootObj`, the base of the `CoroutineBase` hierarchy
-      # `CoroType` inherits from.
-      #
-      # Important: this must come before the generic closure-proc
-      # branch because iter decls match `RoutineKinds`/`isClosure`
-      # too, but the env-injection path below would feed them the
-      # wrong shape.
-      emitIterValue c, dest, n.symId, info
-      inc n
-    elif origTyp.typeKind == MethodT:
-      # A method as a value dispatches like a call of it (doc/language.md,
-      # "Methods"): the value is a thunk whose body is that call, which
-      # `vtables` dispatches. A call's head never gets here (`genCall`).
-      dest.addSymUse methodThunk(c, n.symId, origTyp, info), info
-      inc n
-    elif origTyp.typeKind in RoutineTypes and isClosure(origTyp) and c.typeCache.fetchSymKind(n.symId) in RoutineKinds:
-      if c.closureProcs.contains(n.symId):
-        dest.copyIntoKind TupconstrX, info:
-          dest.copyIntoKind ClosureTupleT, info:
-            c.toProcType(dest, origTyp)
-            dest.addRootRef info
-          dest.addSymUse n.symId, info
-          # nil where no enclosing environment exists, see `emitEnvArg`
-          emitEnvArg c, dest, n.symId, info
-        inc n, SkipExpr
-      else:
-        # proc with closure pragma but doesn't capture any variables.
-        # so it is actually not closure.
-        nonClosureToClosure c, dest, n, origTyp, info
+    let loc = c.typeCache.getLocalInfo(n.symId)
+    if loc.kind in {ParamY, StaticParamY, LetY, VarY, ResultY, CursorY}:
+      emitLocalOrTake c, dest, n, info
+    elif loc.kind in {GvarY, GletY, TvarY, TletY, ConstY}:
+      takeTree dest, n
     else:
-      let repWith = c.currentProc.localToEnv.getOrDefault((c.currentProc.env.typ, n.symId))
-      if repWith.field != SymId(0):
-        # For an EnvIsLocal stack env, `typedEnv` returns the env
-        # object directly — deref-ing it is a type error NIFC rejects.
-        # A heap env (ref) needs the deref, and so does EnvIsParam with
-        # a stack env: there typedEnv yields `(cast (ptr EnvT) ep)` — a
-        # pointer either way (mirrors `treLocal`'s branch).
-        dest.copyIntoKind DotX, info:
-          if c.currentProc.env.needsHeap or c.currentProc.env.mode == EnvIsParam:
-            dest.copyIntoKind DerefX, info:
-              dest.typedEnv info, c.currentProc.env
-          else:
-            dest.typedEnv info, c.currentProc.env
-          dest.addSymUse repWith.field, info
-        inc n, SkipExpr
-      elif c.currentProc.raisingLoopVars.contains(n.symId):
-        # a raising closure iterator's loop variable, see `treLocal`
-        dest.copyIntoKind TupatX, info:
-          dest.addSymUse n.symId, info
-          dest.addIntLit 1, info
-        inc n, SkipExpr
+      # Non-local or nested routine: resolve once and take verbatim unless it is
+      # a routine declaration.
+      var origTyp = default(Cursor)
+      var isRoutineSym = false
+      var isClosureIter = false
+      if loc.kind in RoutineKinds:
+        isRoutineSym = true
+        origTyp = c.typeCache.getType(n, {SkipAliases})
+        isClosureIter = isClosureIterSym(n.symId)
       else:
-        takeTree dest, n
+        let res = tryLoadSym(n.symId)
+        if res.status == LacksNothing and res.decl.symKind in RoutineKinds:
+          isRoutineSym = true
+          origTyp = res.decl
+          isClosureIter = res.decl.symKind == IteratorY and
+            hasPragma(asRoutine(res.decl).pragmas, ClosureP)
+      if isClosureIter:
+        c.typeChanged = true
+        emitIterValue c, dest, n.symId, info
+        inc n
+      elif isRoutineSym and origTyp.typeKind == MethodT:
+        # A method as a value dispatches like a call of it (doc/language.md,
+        # "Methods"): the value is a thunk whose body is that call, which
+        # `vtables` dispatches. A call's head never gets here (`genCall`).
+        c.typeChanged = true
+        dest.addSymUse methodThunk(c, n.symId, origTyp, info), info
+        inc n
+      elif isRoutineSym and origTyp.typeKind in RoutineTypes and isClosure(origTyp):
+        c.typeChanged = true
+        if c.closureProcs.contains(n.symId):
+          dest.copyIntoKind TupconstrX, info:
+            dest.copyIntoKind ClosureTupleT, info:
+              c.toProcType(dest, origTyp)
+              dest.addRootRef info
+            dest.addSymUse n.symId, info
+            # nil where no enclosing environment exists, see `emitEnvArg`
+            emitEnvArg c, dest, n.symId, info
+          inc n, SkipExpr
+        else:
+          # proc with closure pragma but doesn't capture any variables.
+          # so it is actually not closure.
+          nonClosureToClosure c, dest, n, origTyp, info
+      else:
+        emitLocalOrTake c, dest, n, info
   of DotToken, UnknownToken, EofToken, ParLe, ParRi, ExtendedSuffix, LineInfoLit, Ident, SymbolDef,
      IntLit, UIntLit, FloatLit, CharLit, StrLit:
     takeTree dest, n
@@ -2208,6 +2215,8 @@ proc tre(c: var Context; dest: var TokenBuf; n: var Cursor) =
       # the only remaining fork delta at this site).
       let typeStart = dest.len
       var typeSym = SymId(0)
+      let savedChanged = c.typeChanged
+      c.typeChanged = false
       takeInto dest, n:       # TypeS tag
         if n.kind == SymbolDef:
           typeSym = n.symId
@@ -2221,7 +2230,9 @@ proc tre(c: var Context; dest: var TokenBuf; n: var Cursor) =
         elif n.hasMore:
           treType c, dest, n    # body (upstream's empty-body guard)
         while n.hasMore: takeTree dest, n
-      if typeSym != SymId(0):
+      let changed = c.typeChanged
+      c.typeChanged = savedChanged or changed
+      if typeSym != SymId(0) and changed:
         programs.publish(typeSym, dest, typeStart)
     of EmitS:
       # its operands are expressions: a captured local named there needs
@@ -2256,6 +2267,7 @@ proc tre(c: var Context; dest: var TokenBuf; n: var Cursor) =
       NoStmt:
       case n.exprKind
       of CallKinds:
+        c.typeChanged = true
         genCall(c, dest, n)
       of DotX, DdotX:
         takeInto dest, n:
@@ -2269,6 +2281,7 @@ proc tre(c: var Context; dest: var TokenBuf; n: var Cursor) =
           while n.hasMore:
             tre c, dest, n
       of EnvpX:
+        c.typeChanged = true
         let info = n.info
         n.into:
           let path = envPath(c, n.symId, info)
@@ -2280,6 +2293,7 @@ proc tre(c: var Context; dest: var TokenBuf; n: var Cursor) =
       of TypeofX:
         takeTree dest, n
       of ToClosureX:
+        c.typeChanged = true
         treToClosure c, dest, n
       of ErrX, SufX, AtX, DerefX, PatX, ParX, AddrX, NilX,
         InfX, NeginfX, NanX, FalseX, TrueX, AndX, OrX, XorX,
@@ -2404,25 +2418,22 @@ proc elimLambdas*(pass: var Pass; raisesLowered: var HashSet[SymId]) =
     pass.dest.addParLe(n2.cursorTagId, n2.info)  # stmts opener
     n2.into:
       genObjectTypes(c, pass.dest)
-      # Walk statements into a side buffer so we can prepend any
-      # `.closure` iter coro frame types that `transformClosureIter`
-      # accumulates during the walk. The state procs and wrappers
-      # reference those types, so they must appear first in the output
-      # (alongside the env types).
-      var stmtsBuf = createTokenBuf(cap)
+      let insertPos = pass.dest.len
       while n2.hasMore:
-        treStmt(c, stmtsBuf, n2)
+        treStmt(c, pass.dest, n2)
       # Publish the rewritten iter signatures now — the snapshots were
       # taken by `transformClosureIter` while the offsets were valid
-      # (nested iters land in treProcLift's lift buffer, not stmtsBuf,
+      # (nested iters land in treProcLift's lift buffer, not pass.dest,
       # so buffer-relative offsets can't be replayed here). Publishing
       # earlier would change `tryLoadSym(iterSym)` mid-pass and
       # confuse the iter-sym-as-value check.
       for (sym, sig) in c.pendingIterSigs.mitems:
         publishSignature sig, sym, 0
-      pass.dest.add c.coroCtx.coroTypes
-      pass.dest.add c.thunkDecls
-      pass.dest.add stmtsBuf
+      if c.coroCtx.coroTypes.len > 0 or c.thunkDecls.len > 0:
+        var prefix = createTokenBuf(c.coroCtx.coroTypes.len + c.thunkDecls.len)
+        prefix.add c.coroCtx.coroTypes
+        prefix.add c.thunkDecls
+        pass.dest.insert(prefix, insertPos)
       pass.dest.addParRi(n2.endInfo)
     pass.nextTemp = c.coroCtx.nextTemp
     c.typeCache.closeScope()

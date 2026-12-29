@@ -1311,8 +1311,13 @@ proc resolveOverloads(c: var SemContext; dest: var TokenBuf; it: var Item; cs: v
     let isMagic = c.addFn(dest, finalFn, cs.fn.n, m[idx])
     # keep the args' declarations unless a template or macro checks them again,
     # or a magic checks its operand again and never emits it
+    var magicCallKind = NoExpr
+    if isMagic == MagicCallNeedsSemcheck:
+      var bc = readonlyCursorAt(dest, cs.beforeCall)
+      magicCallKind = bc.exprKind
+      endRead bc
     closeArgsScope c, cs, merge = finalFn.kind notin {MacroY, TemplateY} and
-      (isMagic != MagicCallNeedsSemcheck or readonlyCursorAt(dest, cs.beforeCall).exprKind notin
+      (isMagic != MagicCallNeedsSemcheck or magicCallKind notin
         {StaticX, TypeofX, CompilesX, DefinedX, DeclaredX, AstToStrX, IsX})
     if finalFn.kind notin {TemplateY, MacroY}:
       # Nim 2 compat: if a typed-varargs slot matched, replace the flat

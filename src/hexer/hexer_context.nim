@@ -31,6 +31,7 @@ type
     strLitCounter*: int    ## unique suffix for strLitBuf symbols
     typeCache*: TypeCache
     sizeofCache*: SizeofCache  ## shared size-by-symbol memoization
+    instrParamsCache*: Table[SymId, Cursor] ## cached params of instruction/intrinsic callees (nil = ordinary)
     bits*: int
     bigEndian*: bool
     inAsmBody*: bool      ## inside an `{.assembler.}` body: its `while true` and

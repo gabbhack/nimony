@@ -198,6 +198,9 @@ type
       ## (lambdalifting) knows whether the iter it is about to hand us
       ## captures, we don't. Moved into `currentProc` on entry and
       ## cleared, so a following non-capturing iter can't inherit it.
+    proctypeChanged*: bool
+      ## Set by `hooks.trProctype` whenever a `.passive`/itertype proctype
+      ## inside a `TypeS` was lowered, so unchanged types skip republishing.
 
 proc generateContinuationProcImpl*(): Cursor =
   ## Load the `ContinuationProc` typedef body from system, returned as
@@ -2691,6 +2694,8 @@ proc coroTr*(c: var Context; dest: var TokenBuf; n: var Cursor) =
     of TypeS:
       let typeStart = dest.len
       var typeSym = SymId(0)
+      let savedChanged = c.proctypeChanged
+      c.proctypeChanged = false
       takeInto dest, n: # TypeS tag
         if n.kind == SymbolDef:
           typeSym = n.symId
@@ -2699,7 +2704,9 @@ proc coroTr*(c: var Context; dest: var TokenBuf; n: var Cursor) =
         takeTree dest, n # typevars
         takeTree dest, n # pragmas
         c.hooks.trProctype(c, dest, n) # body
-      if typeSym != SymId(0):
+      let changed = c.proctypeChanged
+      c.proctypeChanged = savedChanged or changed
+      if typeSym != SymId(0) and changed:
         var decl = createTokenBuf(dest.len - typeStart + 1)
         for i in typeStart..<dest.len: decl.add dest[i]
         c.loweredTypeDecls.add (sym: typeSym, decl: ensureMove decl)
