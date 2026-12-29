@@ -27,7 +27,7 @@ runnableExamples:
   doAssert m.getMimetype("FaKeXT") == "text/fakelang"
 
 import std/[assertions, tables]
-from std/strutils import startsWith, toLowerAscii, strip
+from std/strutils import toLowerAscii, strip
 
 {.feature: "staticContracts".}
 
@@ -35,6 +35,7 @@ from std/strutils import startsWith, toLowerAscii, strip
 type
   MimeDB* = object
     mimes: OrderedTable[string, string]
+    exts: Table[string, string]
 
 const mimes* = {
   "ez": "application/andrew-inset",
@@ -1033,34 +1034,67 @@ const mimes* = {
 }
 
 
+func hasUpperAscii(s: string): bool {.inline.} =
+  for c in s:
+    if c >= 'A' and c <= 'Z': return true
+  false
+
+func toLowerIfNeeded(s: string): string {.inline.} =
+  if hasUpperAscii(s): toLowerAscii(s)
+  else: s
+
+func rebuildExts(mimedb: var MimeDB) =
+  mimedb.exts = initTable[string, string](mimedb.mimes.len)
+  for ext, mimetype in mimedb.mimes:
+    discard mimedb.exts.hasKeyOrPut(mimetype, ext)
+
 func newMimetypes*(): MimeDB =
   ## Creates a new Mimetypes database. The database will contain the most
   ## common mimetypes.
-  result = MimeDB(mimes: initOrderedTable[string, string]())
+  result = MimeDB(
+    mimes: initOrderedTable[string, string](mimes.len),
+    exts: initTable[string, string](mimes.len))
   for (ext, mimetype) in mimes:
     result.mimes[ext] = mimetype
+  var prevMime = ""
+  for ext, mimetype in result.mimes:
+    if mimetype != prevMime:
+      discard result.exts.hasKeyOrPut(mimetype, ext)
+      prevMime = mimetype
 
 func getMimetype*(mimedb: MimeDB, ext: string, default = "text/plain"): string =
   ## Gets mimetype which corresponds to `ext`. Returns `default` if `ext`
   ## could not be found. `ext` can start with an optional dot which is ignored.
   ## `ext` is lowercased before querying `mimedb`.
-  let key = if ext.startsWith("."): ext.toLowerAscii.substr(1)
-            else: ext.toLowerAscii()
-  mimedb.mimes.getOrDefault(key, default)
+  if ext.len > 0 and ext[0] == '.':
+    let stripped = ext.substr(1)
+    let key = toLowerIfNeeded(stripped)
+    mimedb.mimes.getOrDefault(key, default)
+  elif hasUpperAscii(ext):
+    mimedb.mimes.getOrDefault(toLowerAscii(ext), default)
+  else:
+    mimedb.mimes.getOrDefault(ext, default)
 
 func getExt*(mimedb: MimeDB, mimetype: string, default = "txt"): string =
   ## Gets extension which corresponds to `mimetype`. Returns `default` if
   ## `mimetype` could not be found. Extensions are returned without the
   ## leading dot. `mimetype` is lowercased before querying `mimedb`.
-  let mimeLowered = mimetype.toLowerAscii()
-  for e, m in mimedb.mimes:
-    if m == mimeLowered:
-      return e
-  default
+  if hasUpperAscii(mimetype):
+    mimedb.exts.getOrDefault(toLowerAscii(mimetype), default)
+  else:
+    mimedb.exts.getOrDefault(mimetype, default)
 
 func register*(mimedb: var MimeDB, ext: string, mimetype: string) =
   ## Adds `mimetype` to the `mimedb`.
   ## `mimetype` and `ext` are lowercased before registering on `mimedb`.
   assert ext.strip.len > 0, "ext argument can not be empty string"
   assert mimetype.strip.len > 0, "mimetype argument can not be empty string"
-  mimedb.mimes[ext.toLowerAscii()] = mimetype.toLowerAscii()
+  let extLowered = toLowerIfNeeded(ext)
+  let mimeLowered = toLowerIfNeeded(mimetype)
+  let changed = mimedb.mimes.hasKey(extLowered) and
+    mimedb.mimes.getOrDefault(extLowered) != mimeLowered
+  mimedb.mimes[extLowered] = mimeLowered
+  if changed:
+    mimedb.rebuildExts()
+  else:
+    discard mimedb.exts.hasKeyOrPut(mimeLowered, extLowered)
