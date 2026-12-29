@@ -373,6 +373,7 @@ proc trProctype(c: var Context; dest: var TokenBuf; n: var Cursor) =
     # / `[T: iterator]`: no signature to lower, so copy it through.
     let isTypeclass = nk in {ProctypeT, ItertypeT} and isChildless(n)
     if not isTypeclass and (isPassiveProc or isClosureIterType or isPassiveIterType):
+      c.proctypeChanged = true
       var info = n.info
       if isClosureIterType:
         # open the (closureTuple … (ref RootObj)) wrapper
@@ -449,13 +450,14 @@ func passiveHooks(): Hooks =
 proc transformToCps*(pass: var Pass) =
   var n = pass.n  # Extract cursor locally
   var c = Context(thisModuleSuffix: pass.moduleSuffix,
-    typeCache: createTypeCache(pass.bits), coroTypes: createTokenBuf(10),
+    typeCache: createTypeCache(pass.bits), coroTypes: createTokenBuf(0),
     continuationProcImpl: generateContinuationProcImpl(),
     hooks: passiveHooks(), nextTemp: pass.nextTemp,
     ptrSize: pass.bits div 8)
   c.typeCache.openScope()
   assert n.stmtKind == StmtsS
-  c.coroTypes.addParLe(n.cursorTagId, n.info) # the `(stmts` open tag
+  pass.dest.addParLe(n.cursorTagId, n.info) # the `(stmts` open tag
+  let insertPos = pass.dest.len
   n.into:
     while n.hasMore:
       coroTr(c, pass.dest, n)
@@ -465,9 +467,9 @@ proc transformToCps*(pass: var Pass) =
       publishSignature buf, sym, 0
     for i in 0..<c.loweredTypeDecls.len:
       programs.publish(c.loweredTypeDecls[i].sym, move c.loweredTypeDecls[i].decl)
-    c.coroTypes.add pass.dest # concat coroTypes and other statements
-    c.coroTypes.addParRi() # close the root; its source ParRi may be elided
-  swap c.coroTypes, pass.dest
+    if c.coroTypes.len > 0:
+      pass.dest.insert(c.coroTypes, insertPos)
+    pass.dest.addParRi() # close the root; its source ParRi may be elided
   pass.nextTemp = c.nextTemp
   c.typeCache.closeScope()
 

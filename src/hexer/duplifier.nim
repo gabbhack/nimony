@@ -1596,27 +1596,29 @@ proc trLocation(c: var Context; n: var Cursor; e: Expects; unowned = false)
   # `x` does not own its value as it can be read multiple times.
   # `unowned`: `x` is `owned`, but is converted to an unowned reference, so
   # its copy is a counted copy of that, not one of the owner (RFC #575).
-  let typ = if unowned: skipOwned(getType(c.typeCache, n))
-            else: getType(c.typeCache, n)
-  if e == WantOwner and hasDestructor(c, typ):
-    if isLastRead(c, n):
-      genLastRead(c, n, typ)
-    else:
-      let info = n.info
-      # translate `x` to `=dup(x)`:
-      let hookProc = getHook(c.lifter[], attachedDup, typ, info)
-      if hookProc != NoSymId:
-        copyIntoKind c.dest, CallS, info:
-          copyIntoSymUse c.dest, hookProc, info
-          if isAtom(n):
-            takeTree c.dest, n
-          else:
-            trLocationNonOwner c, n
-      elif isAtom(n):
-        takeTree c.dest, n
+  if e == WantOwner:
+    let typ = if unowned: skipOwned(getType(c.typeCache, n))
+              else: getType(c.typeCache, n)
+    if hasDestructor(c, typ):
+      if isLastRead(c, n):
+        genLastRead(c, n, typ)
       else:
-        trLocationNonOwner c, n
-  elif isAtom(n):
+        let info = n.info
+        # translate `x` to `=dup(x)`:
+        let hookProc = getHook(c.lifter[], attachedDup, typ, info)
+        if hookProc != NoSymId:
+          copyIntoKind c.dest, CallS, info:
+            copyIntoSymUse c.dest, hookProc, info
+            if isAtom(n):
+              takeTree c.dest, n
+            else:
+              trLocationNonOwner c, n
+        elif isAtom(n):
+          takeTree c.dest, n
+        else:
+          trLocationNonOwner c, n
+      return
+  if isAtom(n):
     takeTree c.dest, n
   else:
     trLocationNonOwner c, n
@@ -2037,17 +2039,24 @@ type
   ErrorScan = object
     r: Reporter
     inferred: seq[(SymId, Cursor)] ## generic instances and derived hooks
-    errors: HashSet[SymId] ## the `inferred` routines that became `.error`
+    errors: HashSet[SymId] ## routines known (declared or inferred) to be `.error`
+    notError: HashSet[SymId] ## callees checked via `tryLoadSym` and not declared `.error`
 
-proc isErrorRoutine(s: ErrorScan; fn: SymId): bool =
+proc isErrorRoutine(s: var ErrorScan; fn: SymId): bool =
   if fn in s.errors:
     result = true
+  elif fn in s.notError:
+    result = false
   else:
     let res = tryLoadSym(fn)
     result = res.status == LacksNothing and res.decl.symKind.isRoutine and
       hasPragma(asRoutine(res.decl).pragmas, ErrorP)
+    if result:
+      s.errors.incl fn
+    else:
+      s.notError.incl fn
 
-proc callsErrorRoutine(s: ErrorScan; n: var Cursor): bool =
+proc callsErrorRoutine(s: var ErrorScan; n: var Cursor): bool =
   ## Scans the tree at `n`, advancing past it.
   result = false
   if n.kind == TagLit:
