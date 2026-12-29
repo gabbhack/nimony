@@ -1843,18 +1843,16 @@ proc desugar*(pass: var Pass; activeChecks: set[CheckMode]; lifter: ref LiftingC
   assert n.stmtKind == StmtsS
   let rootTag = n.cursorTagId
   let rootInfo = n.info
-  # The body is built aside so the `const`s hoisted out of it can be emitted
-  # ahead of it: a `const` the C backend meets only after the function reading
-  # it is a use before declaration.
-  var body = createTokenBuf()
+  pass.dest.addParLe(rootTag, rootInfo)
+  let insertPos = pass.dest.len
   n.into:
     while n.hasMore:
-      trStmt c, body, n, isTopScope = true
+      trStmt c, pass.dest, n, isTopScope = true
 
-  pass.dest.addParLe(rootTag, rootInfo)
-  pass.dest.add c.constDecls
-  pass.dest.add body
-  pass.dest.add c.pending
+  if c.constDecls.len > 0:
+    pass.dest.insert(c.constDecls, insertPos)
+  if c.pending.len > 0:
+    pass.dest.add c.pending
   pass.dest.addParRi()
 
   c.typeCache.closeScope()
