@@ -166,29 +166,38 @@ typedef NU8 NU;
 
 #define _GNU_SOURCE
 
+#if defined(__GNUC__) || defined(__clang__)
+#  ifndef NAN
+#    define NAN ((double)__builtin_nan(""))
+#  endif
+#  ifndef INF
+#    define INF ((double)__builtin_inf())
+#  endif
+#else
 // Include math.h to use `NAN` that should be defined in C compilers supports C99.
-#include <math.h>
+#  include <math.h>
 
 // Define NAN in case math.h doesn't define it.
 // NAN definition copied from math.h included in the Windows SDK version 10.0.14393.0
-#ifndef NAN
-#  ifndef _HUGE_ENUF
-#    define _HUGE_ENUF  1e+300  // _HUGE_ENUF*_HUGE_ENUF must overflow
+#  ifndef NAN
+#    ifndef _HUGE_ENUF
+#      define _HUGE_ENUF  1e+300  // _HUGE_ENUF*_HUGE_ENUF must overflow
+#    endif
+#    define NAN_INFINITY ((float)(_HUGE_ENUF * _HUGE_ENUF))
+#    define NAN ((float)(NAN_INFINITY * 0.0F))
 #  endif
-#  define NAN_INFINITY ((float)(_HUGE_ENUF * _HUGE_ENUF))
-#  define NAN ((float)(NAN_INFINITY * 0.0F))
-#endif
 
-#ifndef INF
-#  ifdef INFINITY
-#    define INF INFINITY
-#  elif defined(HUGE_VAL)
-#    define INF  HUGE_VAL
-#  elif defined(_MSC_VER)
-#    include <float.h>
-#    define INF (DBL_MAX+DBL_MAX)
-#  else
-#    define INF (1.0 / 0.0)
+#  ifndef INF
+#    ifdef INFINITY
+#      define INF INFINITY
+#    elif defined(HUGE_VAL)
+#      define INF  HUGE_VAL
+#    elif defined(_MSC_VER)
+#      include <float.h>
+#      define INF (DBL_MAX+DBL_MAX)
+#    else
+#      define INF (1.0 / 0.0)
+#    endif
 #  endif
 #endif
 
