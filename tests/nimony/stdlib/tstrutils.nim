@@ -1178,3 +1178,153 @@ block: # parseInt
   when sizeof(int) == 4:
     assert intFails("4294967298")                 # 2 if it were truncated
     assert intFails("-2147483649")
+
+block: # spaces and repeat edge cases (SSO, heap, n <= 0, COW)
+  assert spaces(-5) == ""
+  assert spaces(0) == ""
+  assert spaces(1) == " "
+  assert spaces(7) == "       "
+  assert spaces(14) == "              "
+  assert spaces(15) == "               "
+  assert spaces(64).len == 64 and spaces(64)[0] == ' ' and spaces(64)[63] == ' '
+
+  assert repeat('x', -3) == ""
+  assert repeat('x', 0) == ""
+  assert repeat('x', 1) == "x"
+  assert repeat('x', 7) == "xxxxxxx"
+  assert repeat('x', 14) == "xxxxxxxxxxxxxx"
+  assert repeat('x', 15) == "xxxxxxxxxxxxxxx"
+  assert repeat('x', 100).len == 100 and repeat('x', 100)[99] == 'x'
+
+  assert repeat("abc", -2) == ""
+  assert repeat("abc", 0) == ""
+  assert repeat("", 10) == ""
+  assert repeat("a", 16) == "aaaaaaaaaaaaaaaa"
+  assert repeat("ab", 1) == "ab"
+  assert repeat("ab", 7) == "ababababababab"
+  assert repeat("ab", 8) == "abababababababab"
+  assert repeat("abc", 17) == "abcabcabcabcabcabcabcabcabcabcabcabcabcabcabcabcabc"
+  let base = "0123456789ABCDEFGH"
+  var rep1 = repeat(base, 1)
+  assert rep1 == base
+  rep1[0] = 'Z'
+  assert base[0] == '0' # COW independence
+
+block: # join edge cases (COW, empty elements, heap)
+  let single = "0123456789ABCDEFGH"
+  var j1 = join([single], ",")
+  assert j1 == single
+  j1[0] = 'X'
+  assert single[0] == '0'
+  assert join(["", "", ""]) == ""
+  assert join(["", "", ""], "-") == "--"
+  assert join(["01234567", "89ABCDEF", "GHIJKLMN"], "::") == "01234567::89ABCDEF::GHIJKLMN"
+
+block: # toLowerAscii / toUpperAscii / replace(char) SSO, heap, no-op COW
+  assert toLowerAscii("") == ""
+  assert toUpperAscii("") == ""
+  let lowerHeap = "abcdefghijklmnopqrstuvwxyz0123456789"
+  var lc = toLowerAscii(lowerHeap)
+  assert lc == lowerHeap
+  lc[0] = 'Z'
+  assert lowerHeap[0] == 'a'
+  assert toLowerAscii("abcdefgH") == "abcdefgh"
+  assert toLowerAscii("0123456789abcdefZ") == "0123456789abcdefz"
+  assert toLowerAscii("A0123456789abcdef") == "a0123456789abcdef"
+
+  let upperHeap = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+  var uc = toUpperAscii(upperHeap)
+  assert uc == upperHeap
+  uc[0] = 'z'
+  assert upperHeap[0] == 'A'
+  assert toUpperAscii("ABCDEFGh") == "ABCDEFGH"
+  assert toUpperAscii("0123456789ABCDEFz") == "0123456789ABCDEFZ"
+  assert toUpperAscii("a0123456789ABCDEF") == "A0123456789ABCDEF"
+
+  var rc = replace(lowerHeap, '!', '?')
+  assert rc == lowerHeap
+  rc[0] = '!'
+  assert lowerHeap[0] == 'a'
+  assert replace(lowerHeap, 'a', 'a') == lowerHeap
+  assert replace("0123456789abcdef0123", '0', '9') == "9123456789abcdef9123"
+  assert replace("0123456789abcdef", 'f', 'F') == "0123456789abcdeF"
+
+block: # delete bounds, empty slice, COW sharing, SSO <-> heap
+  let orig = "0123456789ABCDEFGHIJ"
+  var copy1 = orig
+  copy1.delete(2..5)
+  assert copy1 == "016789ABCDEFGHIJ"
+  assert orig == "0123456789ABCDEFGHIJ" # COW safe
+  copy1.delete(10..15) # suffix delete
+  assert copy1 == "016789ABCD"
+  copy1.delete(5..2) # empty slice
+  assert copy1 == "016789ABCD"
+  copy1.delete(-1..2) # out of bounds
+  assert copy1 == "016789ABCD"
+  copy1.delete(0..100) # out of bounds
+  assert copy1 == "016789ABCD"
+  copy1.delete(100..105) # out of bounds
+  assert copy1 == "016789ABCD"
+  var emptyStr = ""
+  emptyStr.delete(0..0)
+  assert emptyStr == ""
+
+block: # find / count / replace / replaceWord long-window & short-window parity
+  let longHay = repeat("abcd1234efgh5678", 10) # 160 bytes (>= 64)
+  assert longHay.find("efgh") == 8
+  assert longHay.find("efgh", 9) == 24
+  assert longHay.find("5678", 0, 15) == 12
+  assert longHay.find("5678", 0, 14) == -1
+  assert longHay.find("zz") == -1
+  assert longHay.find("gh") == 10
+  assert longHay.find("gh", 150) == 154
+  assert longHay.find("notfoundneedle") == -1
+  assert longHay.find('8') == 15
+  assert longHay.find('8', 16) == 31
+  assert longHay.find('!') == -1
+
+  assert count(longHay, "efgh") == 10
+  assert count(longHay, "gh") == 10
+  assert count(longHay, "8") == 10
+  assert count(longHay, "zzzz") == 0
+  assert count("short", "muchlongerneedle") == 0
+  let aaa = repeat("a", 80)
+  assert count(aaa, "aa") == 40
+  assert count(aaa, "aa", overlapping = true) == 79
+  assert count(aaa, "aaa") == 26
+  assert count(aaa, "aaa", overlapping = true) == 78
+  let ababa = repeat("ab", 50) & "a"
+  assert count(ababa, "aba") == 25
+  assert count(ababa, "aba", overlapping = true) == 50
+
+  # replace no-match COW & single-char delegation & long haystack
+  var rNoMatch = replace(longHay, "NO_MATCH_HERE", "XYZ")
+  assert rNoMatch == longHay
+  rNoMatch[0] = 'Z'
+  assert longHay[0] == 'a'
+  assert replace(longHay, "a", "A") == replace(longHay, 'a', 'A')
+  assert replace(longHay, "efgh", "XY").len == 140
+  assert replace(longHay, "12", "9999").len == 180
+
+  # replaceWord on long haystack (SkipTable path) + non-word match COW
+  let longWords = repeat("foo foobar bar_foo foo! ", 6) # 144 bytes
+  assert replaceWord(longWords, "foo", "baz") == repeat("baz foobar bar_foo baz! ", 6)
+  let noWordBoundary = repeat("foobar barfoo ", 10)
+  var rwNoMatch = replaceWord(noWordBoundary, "foo", "baz")
+  assert rwNoMatch == noWordBoundary
+  rwNoMatch[0] = 'X'
+  assert noWordBoundary[0] == 'f'
+  assert replaceWord("a ab ba a", "a", "X") == "X ab ba X"
+  assert replaceWord(repeat("ab abc zab ab ", 6), "ab", "XY") == repeat("XY abc zab XY ", 6)
+
+block: # multiReplace char LUT precedence & high bytes & empty rules
+  let overlapping = [
+    ({'a', 'b'}, '1'),
+    ({'a', 'c'}, '2'),
+    ({'a', 'b', 'c', 'd'}, '3'),
+  ]
+  assert multiReplace("abcd", overlapping) == "1123"
+  assert multiReplace("0123456789abcdABCD", overlapping) == "01234567891123ABCD"
+  let emptyRules: array[0, (set[char], char)] = []
+  assert multiReplace("hello world 0123456789", emptyRules) == "hello world 0123456789"
+  assert multiReplace("\x80\xFE\xFFa", [({'\x80'..'\xFF'}, '?')]) == "???a"

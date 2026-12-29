@@ -109,7 +109,7 @@ func joinPath*(head, tail: string): string =
       assert joinPath("usr/", "/lib") == "usr/lib"
       assert joinPath("usr/lib", "../bin") == "usr/bin"
 
-  result = newStringOfCap(head.len + tail.len)
+  result = newStringOfCap(head.len + tail.len + 1)
   var state = 0
   joinPathImpl(result, state, head)
   joinPathImpl(result, state, tail)
@@ -308,10 +308,11 @@ proc relativePath*(path, base: string, sep = DirSep): string {.raises.} =
     assert relativePath("foo", "foo", '/') == "."
 
   if path.len == 0: return ""
-  var base = if base == ".": "" else: base
   var path = path
+  var base = base
   path.normalizePathAux
   base.normalizePathAux
+  if base == ".": base = ""
   let a1 = isAbsolute(path)
   let a2 = isAbsolute(base)
   if a1 and not a2:
@@ -363,8 +364,7 @@ proc relativePath*(path, base: string, sep = DirSep): string {.raises.} =
     if ff[1] >= ff[0]:
       if result.len > 0 and result[result.high] != sep:
         result.add sep
-      for i in 0..ff[1] - ff[0]:
-        result.add path[i + ff[0]]
+      result.add toOpenArray(path, ff[0], ff[1])
     if not f.hasNext(path): break
     ff = f.next(path)
 
@@ -378,10 +378,9 @@ proc isRelativeTo*(path: string, base: string): bool {.raises.} =
     assert isRelativeTo("foo/bar", ".")
     assert isRelativeTo("/foo/bar.nim", "/foo/bar.nim")
     assert not isRelativeTo("foo/bar.nims", "foo/bar.nim")
-  let path = pathnorm.normalizePath(path)
-  let base = pathnorm.normalizePath(base)
+  if path.len == 0: return false
   let ret = relativePath(path, base)
-  result = path.len > 0 and not ret.startsWith ".."
+  result = not ret.startsWith ".."
 
 func parentDirPos(path: string): int =
   var q = 1

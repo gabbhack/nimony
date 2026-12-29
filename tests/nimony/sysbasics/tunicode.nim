@@ -249,3 +249,44 @@ block: # a truncated multibyte sequence at the end is clamped, as in Nim 2
   assert "ab\xE2\x82".runeStrAtPos(2) == "\xE2\x82"
   let big = "ab\xE2\x82SECRET"
   assert big.toOpenArray(0, 3).runeStrAtPos(2) == "\xE2\x82"
+
+block: # exhaustive ASCII 0..127 + negative rune parity
+  for code in 0 .. 127:
+    let r = Rune(code)
+    let isUp = code >= ord('A') and code <= ord('Z')
+    let isLo = code >= ord('a') and code <= ord('z')
+    let isSp = code == 0x20 or (code >= 0x09 and code <= 0x0D)
+    assert isUpper(r) == isUp
+    assert isLower(r) == isLo
+    assert isAlpha(r) == (isUp or isLo)
+    assert isWhiteSpace(r) == isSp
+    assert toLower(r) == (if isUp: Rune(code + 32) else: r)
+    assert toUpper(r) == (if isLo: Rune(code - 32) else: r)
+  let neg = Rune(-1)
+  assert not isUpper(neg)
+  assert not isLower(neg)
+  assert not isAlpha(neg)
+  assert not isWhiteSpace(neg)
+  assert toLower(neg) == neg
+  assert toUpper(neg) == neg
+
+block: # toRunes / $(seq[Rune]) / add(Rune) on SSO, heap, multi-byte & invalid runes
+  let emptyRunes: seq[Rune] = @[]
+  assert $emptyRunes == ""
+  assert toRunes("").len == 0
+  let mixed = "Hello, Мир! 日本語 🚀 0123456789"
+  let rs = toRunes(mixed)
+  assert rs.len == mixed.runeLen
+  assert $rs == mixed
+  let asciiLong = "TheQuickBrownFoxJumpsOverTheLazyDog0123456789"
+  assert toLower(asciiLong) == "thequickbrownfoxjumpsoverthelazydog0123456789"
+  assert toUpper(asciiLong) == "THEQUICKBROWNFOXJUMPSOVERTHELAZYDOG0123456789"
+  assert swapCase(asciiLong) == "tHEqUICKbROWNfOXjUMPSoVERtHElAZYdOG0123456789"
+  assert title("hello world\tfoo\nbar αlpha βeta") == "Hello World\tFoo\nBar Αlpha Βeta"
+  var built = ""
+  built.add Rune('A')
+  built.add "€".runeAt(0)
+  built.add "🚀".runeAt(0)
+  built.add Rune(-1) # ignored like fastToUTF8Copy
+  assert built == "A€🚀"
+  assert $(@[Rune('x'), Rune(-1), "ö".runeAt(0)]) == "xö"

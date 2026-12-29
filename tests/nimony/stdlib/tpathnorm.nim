@@ -31,3 +31,15 @@ when doslikeFileSystem:
     # assert result == r"\\?\c:\Users"
     # addNormalizePath("me", result, state, '\\')
     # assert result == r"\\?\c:\Users\me"
+else:
+  block:
+    assert normalizePath("./foo//bar/../baz") == "foo/baz"
+    assert normalizePath("/a/b/c/../../d/./e//f") == "/a/d/e/f"
+    assert normalizePath("../../a/b/../c") == "../../a/c"
+    assert normalizePath("foo/..") == "."
+    assert normalizePath("") == ""
+    var state = 0
+    var res = ""
+    addNormalizePath("/usr/local/share", res, state, '/')
+    addNormalizePath("../bin/nimony", res, state, '/')
+    assert res == "/usr/local/bin/nimony"

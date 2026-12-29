@@ -60,8 +60,16 @@ const
 
 func spaces*(n: int): string =
   ## Returns a string with `n` space characters.
-  result = newString(n)
-  for i in 0 ..< result.len: result[i] = ' '
+  if n <= 0: return ""
+  result = ""
+  let dp = beginStore(result, n)
+  if dp != nil:
+    {.cast(noSideEffect).}:
+      var i = 0
+      while i < n:
+        dp[i] = ' '
+        inc i
+    endStore(result)
 
 func align*(s: string; count: Natural; padding = ' '): string =
   ## Aligns a string `s` with `padding`, so that it is of length `count`.
@@ -124,13 +132,37 @@ func center*(s: string; width: int; fillChar: char = ' '): string =
 
 func repeat*(c: char; n: int): string =
   ## Returns a string made of `c` repeated `n` times.
-  result = newString(n)
-  for i in 0 ..< result.len: result[i] = c
+  if n <= 0: return ""
+  result = ""
+  let dp = beginStore(result, n)
+  if dp != nil:
+    {.cast(noSideEffect).}:
+      var i = 0
+      while i < n:
+        dp[i] = c
+        inc i
+    endStore(result)
 
 func repeat*(s: string; n: int): string =
   ## Returns `s` repeated `n` times.
+  let sLen = s.len
+  if n <= 0 or sLen == 0: return ""
+  if n == 1: return s
+  if sLen == 1: return repeat(s[0], n)
   result = ""
-  for i in 0 ..< n: result.add s
+  if n > MaxContainerLen div sLen:
+    discard beginStore(result, MaxContainerLen + 1)
+    return
+  let totalLen = sLen * n
+  let dp = beginStore(result, totalLen)
+  if dp != nil:
+    copyMem(dp, readRawData(s), sLen)
+    var filled = sLen
+    while filled < totalLen:
+      let chunk = min(filled, totalLen - filled)
+      copyMem(cast[pointer](cast[uint](dp) + uint(filled)), dp, chunk)
+      inc filled, chunk
+    endStore(result)
 
 func isAlphaAscii*(c: char): bool {.inline.} =
   ## Checks whether or not character `c` is alphabetical.
@@ -472,10 +504,37 @@ func join*(a: openArray[string]; sep: string = ""): string =
   runnableExamples:
     doAssert join(["A", "B", "Conclusion"], " -> ") == "A -> B -> Conclusion"
     doAssert join(["ab", "cd"]) == "abcd"
-  result = ""
+  if a.len == 0: return ""
+  if a.len == 1: return a[0]
+  var totalLen = 0
+  let sepLen = sep.len
   for i in 0 ..< a.len:
-    if i > 0: result.add sep
-    result.add a[i]
+    let partLen = a[i].len
+    if partLen > MaxContainerLen - totalLen:
+      totalLen = MaxContainerLen + 1
+      break
+    inc totalLen, partLen
+  if sepLen > 0 and totalLen <= MaxContainerLen:
+    let sepCount = a.len - 1
+    if sepCount > (MaxContainerLen - totalLen) div sepLen:
+      totalLen = MaxContainerLen + 1
+    else:
+      inc totalLen, sepCount * sepLen
+  if totalLen == 0: return ""
+  result = ""
+  let dp = beginStore(result, totalLen)
+  if dp != nil:
+    let sepPtr = if sepLen > 0: readRawData(sep) else: nil
+    var pos = 0
+    for i in 0 ..< a.len:
+      if i > 0 and sepLen > 0:
+        copyMem(cast[pointer](cast[uint](dp) + uint(pos)), sepPtr, sepLen)
+        inc pos, sepLen
+      let partLen = a[i].len
+      if partLen > 0:
+        copyMem(cast[pointer](cast[uint](dp) + uint(pos)), readRawData(a[i]), partLen)
+        inc pos, partLen
+    endStore(result)
 
 func delete*(s: var string, slice: Slice[int]) =
   ## Deletes the items `s[slice]`.
@@ -492,20 +551,23 @@ func delete*(s: var string, slice: Slice[int]) =
     a.delete(1..0) # empty slice
     assert a == "ad"
   #when compileOption("boundChecks"):
-  if slice.a < s.len and slice.a >= 0 and slice.b < s.len:
+  let n = s.len
+  if slice.a < n and slice.a >= 0 and slice.b < n:
     discard
   else:
     # `return` here better than assert because it's no side effect
     return
   if slice.b >= slice.a:
-    var i = slice.a
-    # if j < s.len: moveMem(addr s[i], addr s[j], s.len - j) # pending benchmark
-    for j in slice.b + 1 ..< s.len:
-      # `i` starts at `slice.a <= slice.b < j` and both advance together
-      {.assume: i < j.}
-      s[i] = s[j]
-      inc i
-    shrink(s, i)
+    let tailStart = slice.b + 1
+    let tailLen = n - tailStart
+    let newLen = slice.a + tailLen
+    if tailLen > 0:
+      let p = beginStore(s, n)
+      if p == nil: return
+      moveMem(cast[pointer](cast[uint](p) + uint(slice.a)),
+              cast[pointer](cast[uint](p) + uint(tailStart)), tailLen)
+      endStore(s)
+    shrink(s, newLen)
 
 func continuesWith*(s, prefix: string; start: int): bool =
   ## Returns true if `s` continues with `prefix` at position `start`.
@@ -586,9 +648,27 @@ func toLowerAscii*(s: string): string =
   ## * `normalize func<#normalize,string>`_
   runnableExamples:
     assert toLowerAscii("FooBar!") == "foobar!"
-  result = s
-  for i in 0 ..< result.len:
-    result[i] = toLowerAscii(result[i])
+  let n = s.len
+  if n == 0: return ""
+  let sp = readRawData(s)
+  var first = 0
+  while first < n:
+    let c = sp[first]
+    if c >= 'A' and c <= 'Z': break
+    inc first
+  if first == n:
+    return s
+  result = ""
+  let dp = beginStore(result, n)
+  if dp != nil:
+    if first > 0:
+      copyMem(dp, sp, first)
+    {.cast(noSideEffect).}:
+      var i = first
+      while i < n:
+        dp[i] = toLowerAscii(sp[i])
+        inc i
+    endStore(result)
 
 func toUpperAscii*(c: char): char {.inline.} =
   ## Converts character `c` into upper case.
@@ -618,9 +698,27 @@ func toUpperAscii*(s: string): string =
   ## * `capitalizeAscii func<#capitalizeAscii,string>`_
   runnableExamples:
     assert toUpperAscii("FooBar!") == "FOOBAR!"
-  result = s
-  for i in 0 ..< result.len:
-    result[i] = toUpperAscii(result[i])
+  let n = s.len
+  if n == 0: return ""
+  let sp = readRawData(s)
+  var first = 0
+  while first < n:
+    let c = sp[first]
+    if c >= 'a' and c <= 'z': break
+    inc first
+  if first == n:
+    return s
+  result = ""
+  let dp = beginStore(result, n)
+  if dp != nil:
+    if first > 0:
+      copyMem(dp, sp, first)
+    {.cast(noSideEffect).}:
+      var i = first
+      while i < n:
+        dp[i] = toUpperAscii(sp[i])
+        inc i
+    endStore(result)
 
 func capitalizeAscii*(s: string): string {.inline.} =
   ## Converts the first character of string `s` into upper case.
@@ -742,9 +840,14 @@ func find*(s: string; sub: char; start: Natural = 0; last = -1): int {.
   ## See also:
   ## * `replace func<#replace,string,char,char>`_
   result = -1
-  for i in int(start)..lastIndex(s, last):
-    if s[i] == sub:
-      return i
+  let lastIdx = lastIndex(s, last)
+  if int(start) <= lastIdx:
+    let p = readRawData(s)
+    var i = int(start)
+    while i <= lastIdx:
+      if p[i] == sub:
+        return i
+      inc i
 
 func find*(s: string; chars: set[char]; start: Natural = 0; last = -1): int {.
     ensures: result < s.len.} =
@@ -799,7 +902,7 @@ func find*(a: SkipTable; s, sub: string; start: Natural = 0; last = -1): int {.
   ## * `initSkipTable func<#initSkipTable,string>`_
   ## * `initSkipTable func<#initSkipTable,SkipTable,string>`_
   let
-    last = lastIndex(s, last)
+    lastIdx = lastIndex(s, last)
     subLast = sub.len - 1
 
   if subLast == -1:
@@ -811,16 +914,51 @@ func find*(a: SkipTable; s, sub: string; start: Natural = 0; last = -1): int {.
   # This is an implementation of the Boyer-Moore Horspool algorithms
   # https://en.wikipedia.org/wiki/Boyer%E2%80%93Moore%E2%80%93Horspool_algorithm
   result = -1
-  var skip = int(start)
+  let limit = lastIdx - subLast
+  if int(start) <= limit and limit <= lastIdx:
+    let sp = readRawData(s)
+    let subp = readRawData(sub)
+    let lastCh = subp[subLast]
+    var skip = int(start)
+    while skip <= lastIdx and skip <= limit:
+      let c = sp[skip + subLast]
+      if c == lastCh:
+        if subLast == 0 or
+            cmpMem(cast[pointer](cast[uint](sp) + uint(skip)), subp, subLast) == 0:
+          return skip
+      let step = a[c]
+      if step <= 0 or skip > limit - step: break
+      inc skip, step
 
-  # `skip <= last` follows from the second test (`subLast >= 0`); stated
-  # alone it is a fact the prover can keep, and `result < s.len` with it
-  while skip <= last and last - skip >= subLast:
-    if s.continuesWith(sub, skip):
-      return skip
-    let e = skip + subLast
-    if e >= 0 and e < s.len: inc skip, a[s[e]]
-    else: break
+func findShort(s, sub: string; start: Natural; lastIdx: int): int {.
+    requires: lastIdx < s.len and sub.len >= 2,
+    ensures: result <= s.len.} =
+  ## Fast substring search without building a 2 KiB SkipTable.
+  result = -1
+  let subLen = sub.len
+  let limit = lastIdx - subLen + 1
+  if int(start) > limit: return -1
+  let sp = readRawData(s)
+  let subp = readRawData(sub)
+  let firstCh = subp[0]
+  if subLen == 2:
+    let secondCh = subp[1]
+    var i = int(start)
+    while i <= lastIdx and i <= limit:
+      if sp[i] == firstCh and sp[i + 1] == secondCh:
+        return i
+      inc i
+  else:
+    let subLast = subLen - 1
+    let lastCh = subp[subLast]
+    let midLen = subLen - 2
+    let subMid = cast[pointer](cast[uint](subp) + 1'u)
+    var i = int(start)
+    while i <= lastIdx and i <= limit:
+      if sp[i] == firstCh and sp[i + subLast] == lastCh:
+        if cmpMem(cast[pointer](cast[uint](sp) + uint(i + 1)), subMid, midLen) == 0:
+          return i
+      inc i
 
 func find*(s, sub: string; start: Natural = 0; last = -1): int {.
     ensures: result <= s.len.} =
@@ -833,11 +971,15 @@ func find*(s, sub: string; start: Natural = 0; last = -1): int {.
   ##
   ## See also:
   ## * `replace func<#replace,string,string,string>`_
+  if sub.len == 0:
+    if start > s.len: return -1
+    return int(start)
   if sub.len > s.len - start: return -1
   if sub.len == 1: return find(s, sub[0], start, last)
-
-  # TODO: use `memmem` C function like Nim 2.
-  result = find(initSkipTable(sub), s, sub, start, last)
+  let lastIdx = lastIndex(s, last)
+  if sub.len == 2 or lastIdx - int(start) < 64:
+    return findShort(s, sub, start, lastIdx)
+  result = find(initSkipTable(sub), s, sub, start, lastIdx)
 
 func rfind*(s: string; sub: char; start: Natural = 0; last = -1): int =
   ## Searches for `sub` in `s` inside range `start..last` (both ends included)
@@ -899,20 +1041,53 @@ func count*(s: string; sub: string; overlapping: bool = false): int =
   ## Overlapping occurrences of `sub` only count when `overlapping`
   ## is set to true (default: false).
   assert sub.len > 0
+  if sub.len == 1:
+    return count(s, sub[0])
+  if sub.len > s.len:
+    return 0
   result = 0
   var i: Natural = 0
-  while true:
-    let j = s.find(sub, i)
-    if j < 0: break
-    if overlapping: i = j + 1
-    else: i = j + sub.len
-    inc result
+  let lastIdx = s.high
+  if sub.len == 2 or s.len < 64:
+    while i <= lastIdx:
+      let j = findShort(s, sub, i, lastIdx)
+      if j < 0: break
+      if overlapping: i = j + 1
+      else: i = j + sub.len
+      inc result
+  else:
+    let a = initSkipTable(sub)
+    while i <= lastIdx:
+      let j = find(a, s, sub, i, lastIdx)
+      if j < 0: break
+      if overlapping: i = j + 1
+      else: i = j + sub.len
+      inc result
 
 func replace*(s: string; sub, by: char): string =
   ## Returns a copy of `s` where every `sub` is replaced by `by`.
-  result = s
-  for i in 0 ..< result.len:
-    if result[i] == sub: result[i] = by
+  let n = s.len
+  if n == 0 or sub == by: return s
+  let sp = readRawData(s)
+  var first = 0
+  while first < n:
+    if sp[first] == sub: break
+    inc first
+  if first == n:
+    return s
+  result = ""
+  let dp = beginStore(result, n)
+  if dp != nil:
+    if first > 0:
+      copyMem(dp, sp, first)
+    {.cast(noSideEffect).}:
+      dp[first] = by
+      var i = first + 1
+      while i < n:
+        let c = sp[i]
+        dp[i] = if c == sub: by else: c
+        inc i
+    endStore(result)
 
 func replace*(s, sub: string; by = ""): string =
   ## Replaces every occurrence of the string `sub` in `s` with the string `by`.
@@ -924,36 +1099,57 @@ func replace*(s, sub: string; by = ""): string =
   ## * `replaceWord func<#replaceWord,string,string,string>`_
   ## * `multiReplace func<#multiReplace,string,varargs[]>`_ for substrings
   ## * `multiReplace func<#multiReplace,openArray[char],varargs[]>`_ for single characters
-  result = ""
   let subLen = sub.len
-  if subLen == 0:
-    result = s
-  elif subLen == 1:
+  if subLen == 0 or subLen > s.len:
+    return s
+  if subLen == 1:
+    if by.len == 1:
+      return replace(s, sub[0], by[0])
     # when the pattern is a single char, we use a faster
     # char-based search that doesn't need a skip table:
     let c = sub[0]
     let last = s.high
+    var j = find(s, c, 0, last)
+    if j < 0: return s
+    result = newStringOfCap(s.len)
     var i: Natural = 0
-    while true:
-      let j = find(s, c, i, last)
-      if j < 0: break
-      add result, substr(s, i, j - 1)
-      add result, by
-      i = j + subLen
-    # copy the rest:
-    add result, substr(s, i)
-  else:
-    var a = initSkipTable(sub)
+    while j >= 0 and j <= last:
+      if j > i:
+        result.add toOpenArray(s, i, j - 1)
+      result.add by
+      i = j + 1
+      j = find(s, c, i, last)
+    if i < s.len:
+      result.add toOpenArray(s, i, last)
+  elif subLen == 2 or s.len < 64:
     let last = s.high
+    var j = findShort(s, sub, 0, last)
+    if j < 0: return s
+    result = newStringOfCap(s.len)
     var i: Natural = 0
-    while true:
-      let j = find(a, s, sub, i, last)
-      if j < 0: break
-      add result, substr(s, i, j - 1)
-      add result, by
+    while j >= 0 and j <= last:
+      if j > i:
+        result.add toOpenArray(s, i, j - 1)
+      result.add by
       i = j + subLen
-    # copy the rest:
-    add result, substr(s, i)
+      j = findShort(s, sub, i, last)
+    if i < s.len:
+      result.add toOpenArray(s, i, last)
+  else:
+    let a = initSkipTable(sub)
+    let last = s.high
+    var j = find(a, s, sub, 0, last)
+    if j < 0: return s
+    result = newStringOfCap(s.len)
+    var i: Natural = 0
+    while j >= 0 and j <= last:
+      if j > i:
+        result.add toOpenArray(s, i, j - 1)
+      result.add by
+      i = j + subLen
+      j = find(a, s, sub, i, last)
+    if i < s.len:
+      result.add toOpenArray(s, i, last)
 
 func charInSetAt(s: string; i: int; chars: set[char]): bool =
   ## `s[i] in chars`, false for an `i` outside of `s`.
@@ -966,28 +1162,68 @@ func replaceWord*(s, sub: string, by = ""): string =
   ## Each occurrence of `sub` has to be surrounded by word boundaries
   ## (comparable to `\b` in regular expressions), otherwise it is not
   ## replaced.
-  if sub.len == 0: return s
+  let sublen = sub.len
+  if sublen == 0 or sublen > s.len: return s
   const wordChars = {'a'..'z', 'A'..'Z', '0'..'9', '_', '\128'..'\255'}
   result = ""
-  var a = initSkipTable(sub)
-  var i: Natural = 0
   let last = s.high
-  let sublen = sub.len
-  if sublen > 0:
-    while true:
-      var j = find(a, s, sub, i, last)
+  var matched = false
+  var copyFrom: Natural = 0
+  var searchFrom: Natural = 0
+  if sublen == 1:
+    let c = sub[0]
+    while searchFrom <= last:
+      let j = find(s, c, searchFrom, last)
       if j < 0: break
-      # word boundary?
-      if not s.charInSetAt(j-1, wordChars) and
-          not s.charInSetAt(j+sub.len, wordChars):
-        add result, substr(s, i, j - 1)
-        add result, by
-        i = j + sublen
+      if not s.charInSetAt(j - 1, wordChars) and
+          not s.charInSetAt(j + 1, wordChars):
+        if not matched:
+          result = newStringOfCap(s.len)
+          matched = true
+        if j > copyFrom:
+          result.add toOpenArray(s, copyFrom, j - 1)
+        result.add by
+        copyFrom = j + 1
+        searchFrom = j + 1
       else:
-        add result, substr(s, i, j)
-        i = j + 1
-    # copy the rest:
-    add result, substr(s, i)
+        searchFrom = j + 1
+  elif sublen == 2 or s.len < 64:
+    while searchFrom <= last:
+      let j = findShort(s, sub, searchFrom, last)
+      if j < 0: break
+      if not s.charInSetAt(j - 1, wordChars) and
+          not s.charInSetAt(j + sublen, wordChars):
+        if not matched:
+          result = newStringOfCap(s.len)
+          matched = true
+        if j > copyFrom:
+          result.add toOpenArray(s, copyFrom, j - 1)
+        result.add by
+        copyFrom = j + sublen
+        searchFrom = j + sublen
+      else:
+        searchFrom = j + 1
+  else:
+    let a = initSkipTable(sub)
+    while searchFrom <= last:
+      let j = find(a, s, sub, searchFrom, last)
+      if j < 0: break
+      if not s.charInSetAt(j - 1, wordChars) and
+          not s.charInSetAt(j + sublen, wordChars):
+        if not matched:
+          result = newStringOfCap(s.len)
+          matched = true
+        if j > copyFrom:
+          result.add toOpenArray(s, copyFrom, j - 1)
+        result.add by
+        copyFrom = j + sublen
+        searchFrom = j + sublen
+      else:
+        searchFrom = j + 1
+  if not matched:
+    return s
+  if copyFrom < s.len:
+    result.add toOpenArray(s, copyFrom, last)
 
 func multiReplace*(s: string; replacements: openArray[(string, string)]): string =
   ## Same as `replace<#replace,string,string,string>`_, but specialized for
@@ -1071,15 +1307,32 @@ func multiReplace*(s: openArray[char]; replacements: openArray[(set[char], char)
     # Sanitize a filename with Windows-incompatible characters
     const file = "a/file:with?invalid*chars.txt"
     assert file.multiReplace(WinSanitationRules) == "a-file-with_invalid_chars.txt"
-  result = newStringOfCap(s.len)
-  for i in 0..<s.len:
-    var nextChar = s[i]
-    # Workaround https://github.com/nim-lang/nimony/issues/1451
-    for repl in replacements.items:
-      if nextChar in repl[0]:
-        nextChar = repl[1]
-        break
-    result.add nextChar
+  let n = s.len
+  if n == 0: return ""
+  result = ""
+  if replacements.len == 0:
+    let dp = beginStore(result, n)
+    if dp != nil:
+      copyMem(dp, addr s[0], n)
+      endStore(result)
+    return
+  var lut {.noinit.}: array[char, char]
+  for i in 0 .. 255:
+    let c = char(i)
+    lut[c] = c
+  for rIdx in countdown(replacements.len - 1, 0):
+    let charset = replacements[rIdx][0]
+    let by = replacements[rIdx][1]
+    for i in 0 .. 255:
+      let c = char(i)
+      if c in charset:
+        lut[c] = by
+  let dp = beginStore(result, n)
+  if dp != nil:
+    {.cast(noSideEffect).}:
+      for i in 0 ..< n:
+        dp[i] = lut[s[i]]
+    endStore(result)
 
 const HexChars = "0123456789ABCDEF"
 
