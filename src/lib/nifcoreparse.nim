@@ -42,9 +42,17 @@ proc resolveInfo(b: var TokenBuf; tok: rd.ExpandedToken;
   ## is the comment's vehicle); in the IC use it always rides a positioned sym.
   var comment = StrId(0)
   if tok.comment.len != 0:
-    comment = b.pool.strings.getOrIncl(rd.decodeComment(tok))
+    comment =
+      if rd.commentNeedsDecoding(tok):
+        b.pool.strings.getOrIncl(rd.decodeComment(tok))
+      else:
+        b.pool.strings.getOrInclFromView(tok.comment)
   if tok.filename.len != 0:
-    let f = b.pool.filenames.getOrIncl(rd.decodeFilename(tok))
+    let f =
+      if rd.filenameNeedsDecoding(tok):
+        b.pool.filenames.getOrIncl(rd.decodeFilename(tok))
+      else:
+        b.pool.filenames.getOrInclFromView(tok.filename)
     result = NifLineInfo(file: f, line: tok.pos.line, col: tok.pos.col,
                          comment: comment)
   else:
@@ -64,7 +72,12 @@ proc peekRootInfo*(r: var rd.Reader; pool: Pool): NifLineInfo =
   var tok = default(rd.ExpandedToken)
   rd.next(r, tok)
   if tok.filename.len != 0:
-    result = NifLineInfo(file: pool.filenames.getOrIncl(rd.decodeFilename(tok)),
+    let f =
+      if rd.filenameNeedsDecoding(tok):
+        pool.filenames.getOrIncl(rd.decodeFilename(tok))
+      else:
+        pool.filenames.getOrInclFromView(tok.filename)
+    result = NifLineInfo(file: f,
                          line: tok.pos.line, col: tok.pos.col)
   else:
     result = NoNifLineInfo
@@ -79,8 +92,47 @@ proc internPart(b: var TokenBuf; r: rd.Reader; t: rd.ExpandedToken): StrId =
   else:
     b.pool.strings.getOrInclFromView(t.data)
 
+func parseDisambView(v: StringView): int {.inline.} =
+  ## Zero-alloc counterpart to `nifcore.parseDisamb` directly over `StringView`.
+  if v.len == 0: return -1
+  if v.len > 1 and v[0] == '0': return -1
+  result = 0
+  for i in 0 ..< v.len:
+    let c = v[i]
+    if c notin {'0'..'9'}: return -1
+    result = result * 10 + (ord(c) - ord('0'))
+    if result > DisambMax: return -1
+
+proc addStrFromView(b: var TokenBuf; kind: NifKind; v: StringView) {.inline.} =
+  requirePools(b)
+  if v.len <= StrInlineMaxLen:
+    var payload = StrInlineFlag or (uint32(v.len) shl StrLengthShift)
+    for i in 0 ..< v.len:
+      payload = payload or (uint32(byte(v[i])) shl (StrDataShift + uint32(i) * 8))
+    b.add NifToken(uint32(kind) or (payload shl KindBits))
+  else:
+    let id = uint32 b.pool.strings.getOrInclFromView(v)
+    let payload = uint64(id) shl 1
+    b.add NifToken(uint32(kind) or (uint32(payload and uint64(PayloadMask)) shl KindBits))
+    if payload > uint64(PayloadMask):
+      b.add extendedSuffixToken(uint32(payload shr PayloadBits))
+
+proc addUnsplitSymFromView(b: var TokenBuf; kind: NifKind; v: StringView) {.inline.} =
+  requirePools(b)
+  if v.len <= StrInlineMaxLen:
+    var payload = StrInlineFlag or (uint32(v.len) shl StrLengthShift)
+    for i in 0 ..< v.len:
+      payload = payload or (uint32(byte(v[i])) shl (StrDataShift + uint32(i) * 8))
+    b.add NifToken(uint32(kind) or (payload shl KindBits))
+  else:
+    let s = NifSymbol(name: b.pool.strings.getOrInclFromView(v),
+                      disamb: NoDisamb, dedup: StrId(0), module: StrId(0))
+    let id = symId(b.pool, s)
+    if kind == SymbolDef: b.addSymDef id else: b.addSymUse id
+
 proc addSplitSymbol(b: var TokenBuf; r: var rd.Reader;
-                    head: rd.ExpandedToken; isDef: bool) =
+                    head: rd.ExpandedToken; isDef: bool;
+                    selfModId: var StrId) =
   ## Emit the symbol whose `<name>` is `head` and whose remaining components
   ## follow it as `ExtendedSuffix` tokens (see `nifreader.splitSymbols`). The
   ## pool stores exactly those components, so the common shape is interned
@@ -118,10 +170,12 @@ proc addSplitSymbol(b: var TokenBuf; r: var rd.Reader;
       moduleTok = t
 
   var disamb = -1
-  var disambText = ""
   if hasDisamb:
-    disambText = rd.decodeStr(r, disambTok)  # 1-3 bytes, and the value is needed
-    disamb = parseDisamb(disambText, 0, disambText.len)
+    if not rd.needsDecoding(disambTok):
+      disamb = parseDisambView(disambTok.data)
+    else:
+      let disambText = rd.decodeStr(r, disambTok)
+      disamb = parseDisamb(disambText, 0, disambText.len)
 
   # `rawLen` is an upper bound on the spelling (an escape shrinks, and a module
   # suffix to expand only ever grows it past this test anyway), so it is a sound
@@ -130,7 +184,7 @@ proc addSplitSymbol(b: var TokenBuf; r: var rd.Reader;
     var spelling = rd.decodeStr(r, head)
     if hasDisamb:
       spelling.add '.'
-      spelling.add disambText
+      spelling.add rd.decodeStr(r, disambTok)
     if dedups == 1:
       spelling.add '.'
       spelling.add rd.decodeStr(r, dedupTok)
@@ -147,7 +201,14 @@ proc addSplitSymbol(b: var TokenBuf; r: var rd.Reader;
                     dedup: StrId(0), module: StrId(0))
   if not hasDisamb: s.disamb = NoDisamb
   if dedups == 1: s.dedup = internPart(b, r, dedupTok)
-  if moduleTok.tk == ExtendedSuffix: s.module = internPart(b, r, moduleTok)
+  if moduleTok.tk == ExtendedSuffix:
+    if moduleTok.data.len == 0 and rd.hasModuleSuffixExpansion(moduleTok):
+      if selfModId == StrId(0):
+        assert r.thisModule.len > 0
+        selfModId = b.pool.strings.getOrIncl(r.thisModule)
+      s.module = selfModId
+    else:
+      s.module = internPart(b, r, moduleTok)
   let id = symId(b.pool, s)
   if isDef: b.addSymDef id else: b.addSymUse id
 
@@ -167,6 +228,7 @@ proc parse*(r: var rd.Reader; b: var TokenBuf;
   var parents = @[(file: parentSeed.file, line: parentSeed.line,
                    col: parentSeed.col)]
   var last = NoNifLineInfo
+  var selfModId = StrId(0)
   var nested = 0
   var tok = default(rd.ExpandedToken)
   template emit(info: NifLineInfo) =
@@ -199,20 +261,26 @@ proc parse*(r: var rd.Reader; b: var TokenBuf;
       let info = resolveInfo(b, tok, parents); b.addDotToken(); emit info
     of rd.Ident:
       let info = resolveInfo(b, tok, parents)
-      b.addIdent rd.decodeStr(r, tok); emit info
+      if rd.needsDecoding(tok): b.addIdent rd.decodeStr(r, tok)
+      else: addStrFromView(b, Ident, tok.data)
+      emit info
     of rd.Symbol:
       let info = resolveInfo(b, tok, parents)
-      if tok.suffixes > 0'u8: addSplitSymbol(b, r, tok, isDef = false)
-      else: b.addSymUse rd.decodeStr(r, tok)
+      if tok.suffixes > 0'u8: addSplitSymbol(b, r, tok, isDef = false, selfModId)
+      elif rd.needsDecoding(tok): b.addSymUse rd.decodeStr(r, tok)
+      else: addUnsplitSymFromView(b, Symbol, tok.data)
       emit info
     of rd.SymbolDef:
       let info = resolveInfo(b, tok, parents)
-      if tok.suffixes > 0'u8: addSplitSymbol(b, r, tok, isDef = true)
-      else: b.addSymDef rd.decodeStr(r, tok)
+      if tok.suffixes > 0'u8: addSplitSymbol(b, r, tok, isDef = true, selfModId)
+      elif rd.needsDecoding(tok): b.addSymDef rd.decodeStr(r, tok)
+      else: addUnsplitSymFromView(b, SymbolDef, tok.data)
       emit info
     of rd.StringLit:
       let info = resolveInfo(b, tok, parents)
-      b.addStrLit rd.decodeStr(r, tok); emit info
+      if rd.needsDecoding(tok): b.addStrLit rd.decodeStr(r, tok)
+      else: addStrFromView(b, StrLit, tok.data)
+      emit info
     of rd.CharLit:
       let info = resolveInfo(b, tok, parents); b.addCharLit rd.decodeChar(tok); emit info
     of rd.IntLit:
@@ -266,6 +334,81 @@ proc parseFromFile*(filename: string; unusedName: var string;
 
 # ── toString ─────────────────────────────────────────────────────────────
 
+func decodeInlineBytes(payload: uint32; buf: var array[4, char]): int {.inline.} =
+  result = int((payload shr StrLengthShift) and StrLengthMask)
+  let chars = payload shr StrDataShift
+  for i in 0 ..< result:
+    buf[i] = char((chars shr (uint32(i) * 8)) and 0xFF)
+
+proc emitIdent(bld: var Builder; c: Cursor; pool: Pool) {.inline.} =
+  let payload = c.load.uoperand
+  if (payload and StrInlineFlag) != 0'u32:
+    var buf {.noinit.}: array[4, char]
+    let n = decodeInlineBytes(payload, buf)
+    bld.addIdentBytes(cast[ptr UncheckedArray[char]](addr buf[0]), n)
+  else:
+    bld.addIdent(pool.strings[StrId(combinedPayload(c) shr 1)])
+
+proc emitStrLit(bld: var Builder; c: Cursor; pool: Pool) {.inline.} =
+  let payload = c.load.uoperand
+  if (payload and StrInlineFlag) != 0'u32:
+    var buf {.noinit.}: array[4, char]
+    let n = decodeInlineBytes(payload, buf)
+    bld.addStrLitBytes(cast[ptr UncheckedArray[char]](addr buf[0]), n)
+  else:
+    bld.addStrLit(pool.strings[StrId(combinedPayload(c) shr 1)])
+
+proc emitInlineSym(bld: var Builder; payload: uint32; isDef: bool;
+                   dottedSuffix: string): bool {.inline.} =
+  var buf {.noinit.}: array[4, char]
+  var n = decodeInlineBytes(payload, buf)
+  if dottedSuffix.len > 0 and n >= dottedSuffix.len:
+    var matched = true
+    let base = n - dottedSuffix.len
+    for i in 0 ..< dottedSuffix.len:
+      if buf[base + i] != dottedSuffix[i]:
+        matched = false
+        break
+    if matched:
+      n = base + 1
+  result = bld.addSymbolBytes(cast[ptr UncheckedArray[char]](addr buf[0]), n, isDef) >= 2
+
+proc emitSymId(bld: var Builder; sid: SymId; pool: Pool; isDef: bool;
+               selfModId: StrId; dottedSuffix: string;
+               canStreamSuffix: bool): bool {.inline.} =
+  if not canStreamSuffix:
+    let name = symString(pool, sid)
+    if isDef: return bld.addSymbolDefRetIsGlobal(name, dottedSuffix)
+    else: bld.addSymbol(name, dottedSuffix); return false
+  let s = pool.symbols[sid]
+  if pool.strings[s.name].len == 0:
+    let name = symString(pool, sid)
+    if isDef: return bld.addSymbolDefRetIsGlobal(name, dottedSuffix)
+    else: bld.addSymbol(name, dottedSuffix); return false
+  var dots = bld.addSymbolStart(pool.strings[s.name], isDef)
+  if s.disamb != NoDisamb:
+    bld.addSymbolDotInt(s.disamb)
+    inc dots
+  if s.dedup != StrId(0):
+    dots += bld.addSymbolDotPart(pool.strings[s.dedup])
+  if s.module != StrId(0):
+    if selfModId != StrId(0) and s.module == selfModId:
+      bld.addSymbolTrailingDot()
+      inc dots
+    else:
+      dots += bld.addSymbolDotPart(pool.strings[s.module])
+  result = dots >= 2
+
+proc emitSym(bld: var Builder; c: Cursor; pool: Pool; isDef: bool;
+             selfModId: StrId = StrId(0); dottedSuffix = "";
+             canStreamSuffix = true) {.inline.} =
+  let payload = c.load.uoperand
+  if (payload and StrInlineFlag) != 0'u32:
+    discard emitInlineSym(bld, payload, isDef, dottedSuffix)
+  else:
+    let sid = SymId(combinedPayload(c) shr 1)
+    discard emitSymId(bld, sid, pool, isDef, selfModId, dottedSuffix, canStreamSuffix)
+
 proc emitRelLineInfo(bld: var Builder; abs, parent: NifLineInfo; pool: Pool;
                      emitComment = true) =
   ## Emit a NIF27 line-info suffix for `abs`, relative to the enclosing tag's
@@ -274,17 +417,13 @@ proc emitRelLineInfo(bld: var Builder; abs, parent: NifLineInfo; pool: Pool;
   ## `emitComment` is set, also append it as a `#…#` decoration (the embedded
   ## index passes `emitComment = false` to keep its format comment-free).
   if not abs.file.isValid: return
-  var line = abs.line
-  var col = abs.col
-  var fileStr = ""
   if parent.file.isValid:
-    if abs.file != parent.file: fileStr = pool.filenames[abs.file]
-    if fileStr.len == 0:                 # same file → relative diff
-      line = abs.line - parent.line
-      col = abs.col - parent.col
+    if abs.file == parent.file or pool.filenames[abs.file].len == 0:
+      bld.attachLineInfo(abs.col - parent.col, abs.line - parent.line, "")
+    else:
+      bld.attachLineInfo(abs.col, abs.line, pool.filenames[abs.file])
   else:
-    fileStr = pool.filenames[abs.file]
-  bld.attachLineInfo(col, line, fileStr)
+    bld.attachLineInfo(abs.col, abs.line, pool.filenames[abs.file])
   if emitComment and uint32(abs.comment) != 0'u32:
     bld.attachComment(pool.strings[abs.comment])
 
@@ -332,19 +471,19 @@ proc emitValueWithLineInfo(bld: var Builder; c: var Cursor;
   of DotToken:
     bld.addEmpty(); emitRelLineInfo(bld, abs, parents[^1], pool); c.inc
   of Ident:
-    bld.addIdent(strVal(c, pool))
+    emitIdent(bld, c, pool)
     emitRelLineInfo(bld, abs, parents[^1], pool)
     c.inc
   of StrLit:
-    bld.addStrLit(strVal(c, pool))
+    emitStrLit(bld, c, pool)
     emitRelLineInfo(bld, abs, parents[^1], pool)
     c.inc
   of Symbol:
-    bld.addSymbol(symName(c, pool))
+    emitSym(bld, c, pool, isDef = false)
     emitRelLineInfo(bld, abs, parents[^1], pool)
     c.inc
   of SymbolDef:
-    bld.addSymbolDef(symName(c, pool))
+    emitSym(bld, c, pool, isDef = true)
     emitRelLineInfo(bld, abs, parents[^1], pool)
     c.inc
   of CharLit:
@@ -380,13 +519,13 @@ proc emitValueWithoutLineInfo(bld: var Builder; c: var Cursor;
   of DotToken:
     bld.addEmpty(); c.inc
   of Ident:
-    bld.addIdent(strVal(c, pool)); c.inc
+    emitIdent(bld, c, pool); c.inc
   of StrLit:
-    bld.addStrLit(strVal(c, pool)); c.inc
+    emitStrLit(bld, c, pool); c.inc
   of Symbol:
-    bld.addSymbol(symName(c, pool)); c.inc
+    emitSym(bld, c, pool, isDef = false); c.inc
   of SymbolDef:
-    bld.addSymbolDef(symName(c, pool)); c.inc
+    emitSym(bld, c, pool, isDef = true); c.inc
   of CharLit:
     bld.addCharLit(charLit(c)); c.inc
   of IntLit:
@@ -440,6 +579,7 @@ proc toString*(node: Cursor; sizeHint = 0;
 proc emitValueIndexed(bld: var Builder; c: var Cursor; cur: var NifLineInfo;
                       parents: var seq[NifLineInfo]; tags: TagPool; pool: Pool;
                       index: var Builder; dottedSuffix: string;
+                      selfModId: StrId; canStreamSuffix: bool;
                       mostRecentOffset, previousOffset: var int;
                       rootInfo: NifLineInfo) =
   ## Like `emitValue`, but also records an index entry for every *global*
@@ -463,12 +603,19 @@ proc emitValueIndexed(bld: var Builder; c: var Cursor; cur: var NifLineInfo;
       if escaped: c.inc
       while c.hasMore:
         emitValueIndexed(bld, c, cur, parents, tags, pool, index, dottedSuffix,
+                         selfModId, canStreamSuffix,
                          mostRecentOffset, previousOffset, rootInfo)
     discard parents.pop()
     bld.endTree()
   of SymbolDef:
-    let name = symName(c, pool)
-    let isGlobal = bld.addSymbolDefRetIsGlobal(name, dottedSuffix)
+    let payload = c.load.uoperand
+    let isInline = (payload and StrInlineFlag) != 0'u32
+    let sid = if isInline: SymId(0) else: SymId(combinedPayload(c) shr 1)
+    let isGlobal =
+      if isInline:
+        emitInlineSym(bld, payload, isDef = true, dottedSuffix)
+      else:
+        emitSymId(bld, sid, pool, isDef = true, selfModId, dottedSuffix, canStreamSuffix)
     emitRelLineInfo(bld, abs, parents[^1], pool)
     c.inc
     if isGlobal:
@@ -480,19 +627,22 @@ proc emitValueIndexed(bld: var Builder; c: var Cursor; cur: var NifLineInfo;
       # compound's `(` — carries the diff. (See nifstreams.toModuleString.)
       let parentInfo = if parents.len >= 2: parents[^2] else: rootInfo
       emitRelLineInfo(index, parentInfo, rootInfo, pool, emitComment = false)
-      index.addSymbol(name, dottedSuffix)
+      if isInline:
+        discard emitInlineSym(index, payload, isDef = false, dottedSuffix)
+      else:
+        discard emitSymId(index, sid, pool, isDef = false, selfModId, dottedSuffix, canStreamSuffix)
       index.addIntLit(mostRecentOffset - previousOffset)
       previousOffset = mostRecentOffset
       index.endTree()
   of Symbol:
-    bld.addSymbol(symName(c, pool), dottedSuffix)
+    emitSym(bld, c, pool, isDef = false, selfModId, dottedSuffix, canStreamSuffix)
     emitRelLineInfo(bld, abs, parents[^1], pool); c.inc
   of DotToken:
     bld.addEmpty(); emitRelLineInfo(bld, abs, parents[^1], pool); c.inc
   of Ident:
-    bld.addIdent(strVal(c, pool)); emitRelLineInfo(bld, abs, parents[^1], pool); c.inc
+    emitIdent(bld, c, pool); emitRelLineInfo(bld, abs, parents[^1], pool); c.inc
   of StrLit:
-    bld.addStrLit(strVal(c, pool)); emitRelLineInfo(bld, abs, parents[^1], pool); c.inc
+    emitStrLit(bld, c, pool); emitRelLineInfo(bld, abs, parents[^1], pool); c.inc
   of CharLit:
     bld.addCharLit(charLit(c)); emitRelLineInfo(bld, abs, parents[^1], pool); c.inc
   of IntLit:
@@ -503,6 +653,28 @@ proc emitValueIndexed(bld: var Builder; c: var Cursor; cur: var NifLineInfo;
     emitFloatLit(bld, floatVal(c), abs, parents[^1], pool); c.inc
   of ExtendedSuffix, LineInfoLit, UnknownToken, EofToken, ParLe, ParRi:
     assert false, "suffix token is not a value head"
+
+proc resolveSelfModId(pool: Pool; dottedSuffix: string;
+                      canStreamSuffix: var bool): StrId =
+  ## Look up the module name inside `dottedSuffix` (e.g. `".mymod"` -> `"mymod"`)
+  ## without mutating `pool.strings`. Sets `canStreamSuffix = false` only for
+  ## non-standard suffixes that cannot be matched via `NifSymbol.module`.
+  if dottedSuffix.len == 0:
+    canStreamSuffix = true
+    return StrId(0)
+  if dottedSuffix.len > 1 and dottedSuffix[0] == '.' and
+      dottedSuffix[1] notin {'0'..'9'}:
+    var hasExtraDot = false
+    for i in 1 ..< dottedSuffix.len:
+      if dottedSuffix[i] == '.':
+        hasExtraDot = true
+        break
+    if not hasExtraDot:
+      canStreamSuffix = true
+      ensureIndexed pool.strings
+      return pool.strings.getKeyId(substr(dottedSuffix, 1, dottedSuffix.len - 1))
+  canStreamSuffix = false
+  result = StrId(0)
 
 proc toModuleString*(b: var TokenBuf; dottedSuffix = ""; sizeHint = 0;
                      compact = false): string =
@@ -528,10 +700,13 @@ proc toModuleString*(b: var TokenBuf; dottedSuffix = ""; sizeHint = 0;
   let rootInfo = rawLineInfo(c)
   if rootInfo.isValid:
     emitRelLineInfo(index, rootInfo, NoNifLineInfo, b.pool)
+  var canStreamSuffix = true
+  let selfModId = resolveSelfModId(b.pool, dottedSuffix, canStreamSuffix)
   var mostRecentOffset = 0
   var previousOffset = 0
   while c.hasMore:
     emitValueIndexed(bld, c, cur, parents, b.tags, b.pool, index, dottedSuffix,
+                     selfModId, canStreamSuffix,
                      mostRecentOffset, previousOffset, rootInfo)
   bld.patchIndexAt(patchPos, bld.offset)
   result = bld.extract()
