@@ -28,7 +28,7 @@
 
 {.feature: "staticContracts".}
 
-import std/[syncio, envvars, paths, dirs, strutils]
+import std/[syncio, envvars, paths, dirs, strutils, locks, tables, hashes]
 import std/crypto/x509
 
 when defined(windows):
@@ -152,14 +152,30 @@ else:
       "/usr/local/share/certs",                    # FreeBSD
       "/etc/openssl/certs"]                        # NetBSD
 
-func addRoot(store: var TrustStore; c: sink Certificate) =
+func hashDer(der: seq[byte]): Hash {.inline.} =
+  result = Hash(der.len)
+  for b in der:
+    result = result !& uint(b)
+  result = !$result
+
+func addRoot(store: var TrustStore; seen: var Table[Hash, int];
+             c: sink Certificate): bool =
   ## A store built from a directory sees each root several times (the file and
   ## its hash-named links); keep one.
-  for r in store.roots:
-    if r.der == c.der: return
+  let h = hashDer(c.der)
+  let idx = seen.getOrDefault(h, -1)
+  if idx >= 0 and idx < store.roots.len:
+    if store.roots[idx].der == c.der:
+      return false
+    for r in store.roots:
+      if r.der == c.der: return false
+  else:
+    seen[h] = store.roots.len
   store.roots.add c
+  result = true
 
-proc addFile(store: var TrustStore; path: string): int =
+proc addFile(store: var TrustStore; seen: var Table[Hash, int];
+             path: string): int =
   ## The certificates of a PEM file that are new to `store`.
   result = 0
   var pem = ""
@@ -170,20 +186,27 @@ proc addFile(store: var TrustStore; path: string): int =
   var parsed = TrustStore(roots: @[])
   if parsed.addPem(pem) > 0:
     let before = store.roots.len
-    for c in parsed.roots: store.addRoot c
+    if before == 0:
+      store.roots = newSeqOfCap[Certificate](parsed.roots.len)
+      if seen.len == 0:
+        seen = initTable[Hash, int](parsed.roots.len)
+    for i in 0 ..< parsed.roots.len:
+      discard store.addRoot(seen, move(parsed.roots[i]))
     result = store.roots.len - before
 
-proc addDir(store: var TrustStore; dir: string): int =
+proc addDir(store: var TrustStore; seen: var Table[Hash, int];
+            dir: string): int =
   result = 0
   try:
     for kind, p in walkDir(path(dir)):
       if kind in {pcFile, pcLinkToFile}:
-        result += store.addFile($p)
+        result += store.addFile(seen, $p)
   except:
     discard
 
 when defined(windows):
-  proc addSystemStore(store: var TrustStore; name: string): int =
+  proc addSystemStore(store: var TrustStore; seen: var Table[Hash, int];
+                      name: string): int =
     ## Every certificate of the named system store (`ROOT`, `CA`, ...).
     result = 0
     var n = name
@@ -194,7 +217,7 @@ when defined(windows):
       if (ctx.dwCertEncodingType and X509_ASN_ENCODING) != 0'u32 and ctx.cbCertEncoded > 0'u32:
         var c = default(Certificate)
         if parseCertificate(toOpenArray(ctx.pbCertEncoded, 0, int(ctx.cbCertEncoded) - 1), c):
-          store.addRoot c
+          discard store.addRoot(seen, c)
           inc result
       ctx = certEnumCertificatesInStore(s, ctx)
     discard certCloseStore(s, 0'u32)
@@ -208,12 +231,12 @@ when defined(windows):
     let sep = max(result.rfind('\\'), result.rfind('/'))
     result.setLen max(sep, 0)
 
-  proc addCacertPem(store: var TrustStore): int =
+  proc addCacertPem(store: var TrustStore; seen: var Table[Hash, int]): int =
     ## Nim's convention: `cacert.pem` next to the program, else on the `PATH`.
     const Name = "cacert.pem"
     let here = appDir()
     if here.len > 0:
-      result = store.addFile(here & "\\" & Name)
+      result = store.addFile(seen, here & "\\" & Name)
       if result > 0: return
     result = 0
     for d in getEnv("PATH").split(';'):
@@ -221,7 +244,7 @@ when defined(windows):
       if dir.len >= 2 and dir[0] == '"' and dir[^1] == '"':
         dir = dir.substr(1, dir.len - 2)
       if dir.len > 0:
-        result = store.addFile(dir & "\\" & Name)
+        result = store.addFile(seen, dir & "\\" & Name)
         if result > 0: return
 
   proc toCertError(code: uint32): CertError =
@@ -301,25 +324,67 @@ proc loadTrustStore*(certFile, certDir: string): TrustStore =
   ## (a `PATH`-style list of directories); either may be empty. What
   ## `SSL_CERT_FILE` and `SSL_CERT_DIR` select. Each certificate is kept once.
   result = TrustStore(roots: @[])
-  if certFile.len > 0: discard result.addFile(certFile)
+  var seen = initTable[Hash, int]()
+  if certFile.len > 0: discard result.addFile(seen, certFile)
   if certDir.len > 0:
     for d in certDir.split(when defined(windows): ';' else: ':'):
-      if d.len > 0: discard result.addDir(d)
+      if d.len > 0: discard result.addDir(seen, d)
+
+var
+  gTrustStoreLock: Lock
+  gTrustStoreInited: bool = false
+  gTrustStoreCertFile: string = ""
+  gTrustStoreCertDir: string = ""
+  gTrustStore: TrustStore = TrustStore(roots: @[], system: false)
+
+initLock(gTrustStoreLock)
+
+proc loadSystemTrustStoreUncached(certFile, certDir: string): TrustStore =
+  if certFile.len > 0 or certDir.len > 0:
+    return loadTrustStore(certFile, certDir)
+  result = TrustStore(roots: @[], system: true)
+  var seen = initTable[Hash, int]()
+  when defined(windows):
+    discard result.addSystemStore(seen, "ROOT")
+    discard result.addCacertPem(seen)
+  else:
+    for b in Bundles:
+      if result.addFile(seen, b) > 0: return
+    for d in Dirs:
+      if result.addDir(seen, d) > 0: return
 
 proc loadSystemTrustStore*(): TrustStore =
   ## The operating system's trusted roots; see the module documentation for
   ## where they come from. Empty if none could be found, in which case every
   ## chain fails to verify — never the other way round.
+  ##
+  ## The result is cached process-wide keyed on `(SSL_CERT_FILE, SSL_CERT_DIR)`
+  ## so repeated TLS connections do not re-read and re-parse the trust bundle
+  ## from disk. Call `loadTrustStore` directly when an uncached read is needed.
   let certFile = getEnv("SSL_CERT_FILE")
   let certDir = getEnv("SSL_CERT_DIR")
-  if certFile.len > 0 or certDir.len > 0:
-    return loadTrustStore(certFile, certDir)
-  result = TrustStore(roots: @[], system: true)
-  when defined(windows):
-    discard result.addSystemStore("ROOT")
-    discard result.addCacertPem()
-  else:
-    for b in Bundles:
-      if result.addFile(b) > 0: return
-    for d in Dirs:
-      if result.addDir(d) > 0: return
+  result = default(TrustStore)
+  var hit = false
+  withLock(gTrustStoreLock):
+    {.cast(assumeSync).}:
+      if gTrustStoreInited and
+         gTrustStoreCertFile == certFile and
+         gTrustStoreCertDir == certDir:
+        result = gTrustStore
+        hit = true
+  if hit: return
+  var fresh = loadSystemTrustStoreUncached(certFile, certDir)
+  withLock(gTrustStoreLock):
+    {.cast(assumeSync).}:
+      if gTrustStoreInited and
+         gTrustStoreCertFile == certFile and
+         gTrustStoreCertDir == certDir:
+        result = gTrustStore
+        hit = true
+      else:
+        gTrustStore = fresh
+        gTrustStoreCertFile = certFile
+        gTrustStoreCertDir = certDir
+        gTrustStoreInited = true
+  if not hit:
+    result = ensureMove(fresh)
