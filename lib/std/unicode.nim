@@ -34,19 +34,6 @@ when not defined(cpu32):
     ## TODO: fixes type inference
     chr(int(x))
 
-func add(x: var string, y: openArray[char]) =
-  ## Concatenates `x` and `y` in place. `y` must not overlap with `x` to
-  ## allow future `memcpy` optimizations.
-  # Use `{.noalias.}` ?
-  let n = x.len
-  x.setLen n + y.len
-    # pending #19727
-    # setLen unnecessarily zeros memory
-  var i = 0
-  while i < y.len:
-    x[n + i] = y[i]
-    i.inc
-
 #----------------------------------------------------
 
 template toOa(s: string): openArray[char] = s.toOpenArray(0, s.high)
@@ -56,9 +43,12 @@ func substr(s: openArray[char], first, last: int): string =
   # Copied substr from system
   let first = max(first, 0)
   let L = max(min(last, high(s)) - first + 1, 0)
-  result = newString(L)
-  for i in 0 .. L-1:
-    result[i] = s[i+first]
+  if L <= 0: return ""
+  result = ""
+  let dp = beginStore(result, L)
+  if dp != nil:
+    copyMem(dp, addr s[first], L)
+    endStore(result)
 
 func substr(s: openArray[char]): string =
   result = substr(s, 0, high(s))
@@ -330,6 +320,78 @@ template fastToUTF8Copy*(c: Rune, s: var string, pos: int, doInc = true): untype
   else:
     discard # error, exception?
 
+func utf8ByteLen(c: Rune): int {.inline.} =
+  let i = RuneImpl(c)
+  if i <=% 127: 1
+  elif i <=% 0x07FF: 2
+  elif i <=% 0xFFFF: 3
+  elif i <=% 0x001FFFFF: 4
+  elif i <=% 0x03FFFFFF: 5
+  elif i <=% 0x7FFFFFFF: 6
+  else: 0
+
+func encodeRuneTo(dp: ptr UncheckedArray[char]; pos: var int; c: Rune) {.inline.} =
+  let i = RuneImpl(c)
+  {.cast(noSideEffect).}:
+    if i <=% 127:
+      {.assume: 0 <= i and i <= 127.}
+      dp[pos] = chr(i)
+      inc pos
+    elif i <=% 0x07FF:
+      {.assume: 0 <= i and i <= 0x07FF.}
+      dp[pos] = chr((i shr 6) or 0b110_00000)
+      dp[pos + 1] = chr((i and ones(6)) or 0b10_0000_00)
+      inc pos, 2
+    elif i <=% 0xFFFF:
+      {.assume: 0 <= i and i <= 0xFFFF.}
+      dp[pos] = chr(i shr 12 or 0b1110_0000)
+      dp[pos + 1] = chr(i shr 6 and ones(6) or 0b10_0000_00)
+      dp[pos + 2] = chr(i and ones(6) or 0b10_0000_00)
+      inc pos, 3
+    elif i <=% 0x001FFFFF:
+      {.assume: 0 <= i and i <= 0x001FFFFF.}
+      dp[pos] = chr(i shr 18 or 0b1111_0000)
+      dp[pos + 1] = chr(i shr 12 and ones(6) or 0b10_0000_00)
+      dp[pos + 2] = chr(i shr 6 and ones(6) or 0b10_0000_00)
+      dp[pos + 3] = chr(i and ones(6) or 0b10_0000_00)
+      inc pos, 4
+    elif i <=% 0x03FFFFFF:
+      {.assume: 0 <= i and i <= 0x03FFFFFF.}
+      dp[pos] = chr(i shr 24 or 0b111110_00)
+      dp[pos + 1] = chr(i shr 18 and ones(6) or 0b10_0000_00)
+      dp[pos + 2] = chr(i shr 12 and ones(6) or 0b10_0000_00)
+      dp[pos + 3] = chr(i shr 6 and ones(6) or 0b10_0000_00)
+      dp[pos + 4] = chr(i and ones(6) or 0b10_0000_00)
+      inc pos, 5
+    elif i <=% 0x7FFFFFFF:
+      {.assume: 0 <= i and i <= 0x7FFFFFFF.}
+      dp[pos] = chr(i shr 30 or 0b1111110_0)
+      dp[pos + 1] = chr(i shr 24 and ones(6) or 0b10_0000_00)
+      dp[pos + 2] = chr(i shr 18 and ones(6) or 0b10_0000_00)
+      dp[pos + 3] = chr(i shr 12 and ones(6) or 0b10_0000_00)
+      dp[pos + 4] = chr(i shr 6 and ones(6) or 0b10_0000_00)
+      dp[pos + 5] = chr(i and ones(6) or 0b10_0000_00)
+      inc pos, 6
+
+func add*(s: var string; c: Rune) =
+  ## Adds a rune ``c`` to a string ``s``.
+  runnableExamples:
+    var s = "abc"
+    let c = "ä".runeAt(0)
+    s.add(c)
+    assert s == "abcä"
+
+  let i = RuneImpl(c)
+  if i <=% 127:
+    {.assume: 0 <= i and i <= 127.}
+    s.add chr(i)
+  else:
+    var buf {.noinit.}: array[6, char]
+    var n = 0
+    encodeRuneTo(cast[ptr UncheckedArray[char]](addr buf[0]), n, c)
+    if n > 0:
+      s.add buf.toOpenArray(0, n - 1)
+
 func toUTF8*(c: Rune): string =
   ## Converts a rune into its UTF-8 representation.
   ##
@@ -343,18 +405,7 @@ func toUTF8*(c: Rune): string =
     assert a.runeAt(1).toUTF8 == "ñ"
 
   result = ""
-  fastToUTF8Copy(c, result, 0, false)
-
-func add*(s: var string; c: Rune) =
-  ## Adds a rune ``c`` to a string ``s``.
-  runnableExamples:
-    var s = "abc"
-    let c = "ä".runeAt(0)
-    s.add(c)
-    assert s == "abcä"
-
-  let pos = s.len
-  fastToUTF8Copy(c, s, pos, false)
+  result.add c
 
 func `$`*(rune: Rune): string =
   ## An alias for `toUTF8 <#toUTF8,Rune>`_.
@@ -375,9 +426,22 @@ func `$`*(runes: seq[Rune]): string =
       someRunes = toRunes(someString)
     assert $someRunes == someString
 
-  result = ""
+  if runes.len == 0: return ""
+  var totalLen = 0
   for rune in runes:
-    result.add rune
+    let step = utf8ByteLen(rune)
+    if step > MaxContainerLen - totalLen:
+      totalLen = MaxContainerLen + 1
+      break
+    inc totalLen, step
+  if totalLen == 0: return ""
+  result = ""
+  let dp = beginStore(result, totalLen)
+  if dp != nil:
+    var pos = 0
+    for rune in runes:
+      encodeRuneTo(dp, pos, rune)
+    endStore(result)
 
 func runeOffset*(s: openArray[char], pos: Natural, start: Natural = 0): int =
   ## Returns the **byte offset** in ``s`` where **code-point index** ``pos`` begins,
@@ -574,6 +638,8 @@ func toLower*(c: Rune): Rune =
   ## * `toTitle func <#toTitle,Rune>`_
   ## * `isLower func <#isLower,Rune>`_
   var c = RuneImpl(c)
+  if c <= 127:
+    return if c >= 65 and c <= 90: Rune(c + 32) else: Rune(c)
   var p = binarySearch(c, toLowerRanges, len(toLowerRanges) div 3, 3)
   if p >= 0 and c >= toLowerRanges[p] and c <= toLowerRanges[p+1]:
     return Rune(c + toLowerRanges[p+2] - 500)
@@ -592,6 +658,8 @@ func toUpper*(c: Rune): Rune =
   ## * `toTitle func <#toTitle,Rune>`_
   ## * `isUpper func <#isUpper,Rune>`_
   var c = RuneImpl(c)
+  if c <= 127:
+    return if c >= 97 and c <= 122: Rune(c - 32) else: Rune(c)
   var p = binarySearch(c, toUpperRanges, len(toUpperRanges) div 3, 3)
   if p >= 0 and c >= toUpperRanges[p] and c <= toUpperRanges[p+1]:
     return Rune(c + toUpperRanges[p+2] - 500)
@@ -623,6 +691,8 @@ func isLower*(c: Rune): bool =
   ## * `isUpper func <#isUpper,Rune>`_
   ## * `isTitle func <#isTitle,Rune>`_
   var c = RuneImpl(c)
+  if c <= 127:
+    return c >= 97 and c <= 122
   # Note: toUpperRanges is correct here!
   var p = binarySearch(c, toUpperRanges, len(toUpperRanges) div 3, 3)
   if p >= 0 and c >= toUpperRanges[p] and c <= toUpperRanges[p+1]:
@@ -645,6 +715,8 @@ func isUpper*(c: Rune): bool =
   ## * `isAlpha func <#isAlpha,Rune>`_
   ## * `isWhiteSpace func <#isWhiteSpace,Rune>`_
   var c = RuneImpl(c)
+  if c <= 127:
+    return c >= 65 and c <= 90
   # Note: toLowerRanges is correct here!
   var p = binarySearch(c, toLowerRanges, len(toLowerRanges) div 3, 3)
   if p >= 0 and c >= toLowerRanges[p] and c <= toLowerRanges[p+1]:
@@ -664,9 +736,11 @@ func isAlpha*(c: Rune): bool =
   ## * `isAlpha func <#isAlpha,Rune>`_
   ## * `isWhiteSpace func <#isWhiteSpace,Rune>`_
   ## * `isCombining func <#isCombining,Rune>`_
-  if isUpper(c) or isLower(c):
-    return true
   var c = RuneImpl(c)
+  if c <= 127:
+    return (c >= 65 and c <= 90) or (c >= 97 and c <= 122)
+  if isUpper(Rune(c)) or isLower(Rune(c)):
+    return true
   var p = binarySearch(c, alphaRanges, len(alphaRanges) div 2, 2)
   if p >= 0 and c >= alphaRanges[p] and c <= alphaRanges[p+1]:
     return true
@@ -696,6 +770,8 @@ func isWhiteSpace*(c: Rune): bool =
   ## * `isTitle func <#isTitle,Rune>`_
   ## * `isAlpha func <#isAlpha,Rune>`_
   var c = RuneImpl(c)
+  if c <= 127:
+    return c == 32 or (c >= 9 and c <= 13)
   var p = binarySearch(c, spaceRanges, len(spaceRanges) div 2, 2)
   if p >= 0 and c >= spaceRanges[p] and c <= spaceRanges[p+1]:
     return true
@@ -752,33 +828,57 @@ func isSpace*(s: openArray[char]): bool {.noSideEffect.} =
 
 func convertRune(s: openArray[char], runeProc: proc (c: Rune): Rune {.noSideEffect, nimcall.}): string =
   ## Convert runes in ``s`` using ``runeProc`` as the converter.
-  result = newString(len(s))
+  if len(s) == 0: return ""
+  result = newStringOfCap(len(s))
   var
     i = 0
-    resultIndex = 0
     rune: Rune
   while i < len(s):
     fastRuneAt(s, i, rune, doInc = true)
     rune = runeProc(rune)
-    fastToUTF8Copy(rune, result, resultIndex, doInc = true)
-
-func toUpperImpl(c: Rune): Rune =
-  result = toUpper(c)
+    result.add rune
 
 func toUpper*(s: openArray[char]): string {.noSideEffect.} =
   ## Converts ``s`` into upper-case runes.
   runnableExamples:
     assert toUpper("abγ") == "ABΓ"
-  convertRune(s, toUpperImpl)
-
-func toLowerImpl(c: Rune): Rune =
-  result = toLower(c)
+  if len(s) == 0: return ""
+  result = newStringOfCap(len(s))
+  var
+    i = 0
+    rune: Rune
+  while i < len(s):
+    let b = s[i]
+    if b <= '\127':
+      if b >= 'a' and b <= 'z':
+        result.add char(ord(b) - 32)
+      else:
+        result.add b
+      inc i
+    else:
+      fastRuneAt(s, i, rune, doInc = true)
+      result.add toUpper(rune)
 
 func toLower*(s: openArray[char]): string {.noSideEffect.} =
   ## Converts ``s`` into lower-case runes.
   runnableExamples:
     assert toLower("ABΓ") == "abγ"
-  convertRune(s, toLowerImpl)
+  if len(s) == 0: return ""
+  result = newStringOfCap(len(s))
+  var
+    i = 0
+    rune: Rune
+  while i < len(s):
+    let b = s[i]
+    if b <= '\127':
+      if b >= 'A' and b <= 'Z':
+        result.add char(ord(b) + 32)
+      else:
+        result.add b
+      inc i
+    else:
+      fastRuneAt(s, i, rune, doInc = true)
+      result.add toLower(rune)
 
 func swapCase*(s: openArray[char]): string {.noSideEffect.} =
   ## Swaps the case of runes in ``s``.
@@ -788,18 +888,28 @@ func swapCase*(s: openArray[char]): string {.noSideEffect.} =
   runnableExamples:
     assert swapCase("Αlpha Βeta Γamma") == "αLPHA βETA γAMMA"
 
+  if len(s) == 0: return ""
+  result = newStringOfCap(len(s))
   var
     i = 0
-    resultIndex = 0
     rune: Rune
-  result = newString(len(s))
   while i < len(s):
-    fastRuneAt(s, i, rune)
-    if rune.isUpper():
-      rune = rune.toLower()
-    elif rune.isLower():
-      rune = rune.toUpper()
-    fastToUTF8Copy(rune, result, resultIndex, doInc = true)
+    let b = s[i]
+    if b <= '\127':
+      if b >= 'A' and b <= 'Z':
+        result.add char(ord(b) + 32)
+      elif b >= 'a' and b <= 'z':
+        result.add char(ord(b) - 32)
+      else:
+        result.add b
+      inc i
+    else:
+      fastRuneAt(s, i, rune)
+      if rune.isUpper():
+        rune = rune.toLower()
+      elif rune.isLower():
+        rune = rune.toUpper()
+      result.add rune
 
 func capitalize*(s: openArray[char]): string {.noSideEffect.} =
   ## Converts the first character of ``s`` into an upper-case rune.
@@ -878,11 +988,11 @@ func title*(s: openArray[char]): string {.noSideEffect.} =
   runnableExamples:
     assert title("αlpha βeta γamma") == "Αlpha Βeta Γamma"
 
+  if len(s) == 0: return ""
   var
     i = 0
-    resultIndex = 0
     rune: Rune
-  result = newString(len(s))
+  result = newStringOfCap(len(s))
   var firstRune = true
 
   while i < len(s):
@@ -892,7 +1002,7 @@ func title*(s: openArray[char]): string {.noSideEffect.} =
       firstRune = false
     elif rune.isWhiteSpace():
       firstRune = true
-    fastToUTF8Copy(rune, result, resultIndex, doInc = true)
+    result.add rune
 
 
 iterator runes*(s: openArray[char]): Rune =
@@ -927,7 +1037,7 @@ func toRunes*(s: openArray[char]): seq[Rune] =
     let a = toRunes("aáä")
     assert a == @["a".runeAt(0), "á".runeAt(0), "ä".runeAt(0)]
 
-  result = newSeq[Rune](0)
+  result = newSeqOfCap[Rune](s.runeLen)
   for r in s.runes:
     result.add(r)
 
