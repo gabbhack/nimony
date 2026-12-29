@@ -342,29 +342,61 @@ proc boundsFrom*(facts: Facts; v: VarId; reverse = false): Table[VarId, xint] =
   ## with `v <= x + c` (with `reverse`: `x <= v + c`). Each entry is the weight
   ## of an actual chain, so it is implied even where the search stops before it
   ## converges — contradictory facts form a negative cycle.
-  result = initTable[VarId, xint]()
+  result = initTable[VarId, xint](16)
   result[v] = createXint(0'i64)
+  if facts.x.len == 0: return
+  let nan = createNaN()
   let maxIter = max(facts.x.len, 1) * 2  # enough for longest path
   for _ in 0 ..< maxIter:
     var changed = false
     for f in facts.x:
       let src = if reverse: f.b else: f.a
       let dst = if reverse: f.a else: f.b
-      if src in result:
-        let newDist = result.getOrDefault(src) + f.c
+      let srcDist = result.getOrDefault(src, nan)
+      if not srcDist.isNaN:
+        let newDist = srcDist + f.c
         # A sum past `xint`'s range bounds nothing. Recording it anyway would
         # be worse than useless: NaN compares false against everything, so a
         # real, tighter chain found later could never replace it — and which
         # chain is found first depends on the order of the facts.
         if newDist.isNaN: continue
-        if dst notin result or newDist < result.getOrDefault(dst):
+        let dstDist = result.getOrDefault(dst, nan)
+        if dstDist.isNaN or newDist < dstDist:
           result[dst] = newDist
           changed = true
     if not changed: break
 
 proc complexImplies(facts: Facts; v: LeXplusC): bool =
-  let dist = boundsFrom(facts, v.a)
-  result = v.b in dist and dist.getOrDefault(v.b) <= v.c
+  if v.a == v.b and createXint(0'i64) <= v.c:
+    return true
+  if facts.x.len == 0 or (v.a != v.b and facts.x.len <= 1):
+    return false
+  var hasOut = false
+  var hasIn = false
+  for f in facts.x:
+    if f.a == v.a: hasOut = true
+    if f.b == v.b: hasIn = true
+  if not (hasOut and hasIn):
+    return false
+  var dist = initTable[VarId, xint](16)
+  dist[v.a] = createXint(0'i64)
+  let nan = createNaN()
+  let maxIter = max(facts.x.len, 1) * 2
+  for _ in 0 ..< maxIter:
+    var changed = false
+    for f in facts.x:
+      let srcDist = dist.getOrDefault(f.a, nan)
+      if not srcDist.isNaN:
+        let newDist = srcDist + f.c
+        if newDist.isNaN: continue
+        if f.b == v.b and newDist <= v.c:
+          return true
+        let dstDist = dist.getOrDefault(f.b, nan)
+        if dstDist.isNaN or newDist < dstDist:
+          dist[f.b] = newDist
+          changed = true
+    if not changed: break
+  result = false
 
 proc intImplies(facts: Facts; v: LeXplusC): bool =
   simpleImplies(facts, v) or complexImplies(facts, v)
@@ -375,18 +407,29 @@ func nilOn(n: LeXplusC; y: VarId): LeXplusC = (if n.a == NilVarId: isNotNil(y) e
 proc equated(f: Facts; x: VarId): seq[VarId] =
   ## The locations the integer facts prove equal to `x`.
   result = @[]
+  if f.x.len < 2: return
+  var hasOut = false
+  var hasIn = false
+  for e in f.x:
+    if e.a == x and e.b != x: hasOut = true
+    elif e.b == x and e.a != x: hasIn = true
+  if not (hasOut and hasIn): return
   let up = boundsFrom(f, x)
   let down = boundsFrom(f, x, reverse = true)
+  let zero = createXint(0'i64)
+  let nan = createNaN()
   for y, c in up:
-    if y notin [x, VarId(0)] and c <= createXint(0'i64) and y in down and
-        down.getOrDefault(y) <= createXint(0'i64):
-      result.add y
+    if y notin [x, VarId(0)] and c <= zero:
+      let dc = down.getOrDefault(y, nan)
+      if not dc.isNaN and dc <= zero:
+        result.add y
 
 proc spreadNils*(f: var Facts; about = InvalidVarId) =
   ## Files each nil fact (about `about` only, if given) for every location the
   ## integer facts equate with its own: after `var q = p; if q == nil: return`
   ## that is `p`, which keeps it when `q` moves on. Integer facts are never
   ## derived from nil facts.
+  if f.nils.len == 0 or f.x.len < 2: return
   var spread: seq[LeXplusC] = @[]
   for n in f.nils:
     if about == InvalidVarId or nilLoc(n) == about:
@@ -402,9 +445,18 @@ proc implies*(facts: Facts; v: LeXplusC): bool =
     result = n.isValid and nilFactAt(facts, n) >= 0
     if n.isValid and not result:
       let x = nilLoc(n)
-      let eq = equated(facts, x)
+      var hasSamePolarity = false
       for m in facts.nils:
-        if (m.a == NilVarId) == (n.a == NilVarId) and nilLoc(m) in eq: result = true
+        if (m.a == NilVarId) == (n.a == NilVarId):
+          hasSamePolarity = true
+          break
+      if hasSamePolarity:
+        let eq = equated(facts, x)
+        if eq.len > 0:
+          for m in facts.nils:
+            if (m.a == NilVarId) == (n.a == NilVarId) and nilLoc(m) in eq:
+              result = true
+              break
       if not result:
         result = if n.a == NilVarId: intImplies(facts, query(VarId(0), x, createXint(-1'i64)))
                  else: intImplies(facts, query(x, VarId(0)))
@@ -473,19 +525,25 @@ proc merge*(x: Facts; xstart: int; y: Facts; negate: bool): Facts =
   result = Facts()
   for key, c in best:
     result.x.add LeXplusC(a: key[0], b: key[1], c: c)
-  if not negate:
-    var cx = x
-    var cy = y
-    spreadNils(cx)
-    spreadNils(cy)
-    for n in cx.nils:
-      if nilFactAt(cy, n) >= 0: result.nils.add n
+  if not negate and x.nils.len > 0 and y.nils.len > 0:
+    if x.x.len >= 2 or y.x.len >= 2:
+      var cx = Facts(x: x.x, nils: x.nils)
+      var cy = Facts(x: y.x, nils: y.nils)
+      spreadNils(cx)
+      spreadNils(cy)
+      for n in cx.nils:
+        if nilFactAt(cy, n) >= 0: result.nils.add n
+    else:
+      for n in x.nils:
+        if nilFactAt(y, n) >= 0: result.nils.add n
 
 proc tightest(f: Facts): Table[(VarId, VarId), xint] =
-  result = initTable[(VarId, VarId), xint]()
+  result = initTable[(VarId, VarId), xint](16)
+  let nan = createNaN()
   for x in f.x:
     let key = (x.a, x.b)
-    if key notin result or x.c < result.getOrDefault(key):
+    let cur = result.getOrDefault(key, nan)
+    if cur.isNaN or x.c < cur:
       result[key] = x.c
 
 proc derivedBound(f: Facts; chains: var Table[VarId, Table[VarId, xint]];
@@ -493,9 +551,10 @@ proc derivedBound(f: Facts; chains: var Table[VarId, Table[VarId, xint]];
   ## The tightest `c` a chain of `f` gives for `a <= b + c`, NaN if none does.
   ## `chains` caches `boundsFrom` per start: a join asks about the same `a`
   ## (the constant 0 above all) many times.
-  if a notin chains: chains[a] = boundsFrom(f, a)
-  let dist = chains.getOrDefault(a)
-  result = if b in dist: dist.getOrDefault(b) else: createNaN()
+  var dist = addr chains.mgetOrPut(a, default(Table[VarId, xint]))
+  if dist[].len == 0:
+    dist[] = boundsFrom(f, a)
+  result = dist[].getOrDefault(b, createNaN())
 
 proc join*(x, y: Facts): Facts =
   ## The facts that hold after a confluence of `x` and `y`: every bound one side
@@ -506,21 +565,33 @@ proc join*(x, y: Facts): Facts =
   ## at the weaker of the stated and the derived constant: `r = 0` in one arm
   ## and `r = x` under `x <= 2` in the other still leave `r <= 2`.
   result = Facts()
-  var cx = x
-  var cy = y
-  spreadNils(cx) # each side's nil facts as its integer equalities spread them
-  spreadNils(cy)
-  for n in cx.nils:
-    if nilFactAt(cy, n) >= 0: result.nils.add n
-  for n in x.ne:
-    if impliesNe(y, n): result.ne.add n
+  if x.nils.len > 0 and y.nils.len > 0:
+    if x.x.len >= 2 or y.x.len >= 2:
+      var cx = Facts(x: x.x, nils: x.nils)
+      var cy = Facts(x: y.x, nils: y.nils)
+      spreadNils(cx) # each side's nil facts as its integer equalities spread them
+      spreadNils(cy)
+      for n in cx.nils:
+        if nilFactAt(cy, n) >= 0: result.nils.add n
+    else:
+      for n in x.nils:
+        if nilFactAt(y, n) >= 0: result.nils.add n
+  if x.ne.len > 0 and y.ne.len > 0:
+    for n in x.ne:
+      if impliesNe(y, n): result.ne.add n
+  if x.x.len == 0 or y.x.len == 0: return
+  if x.x.len == 1 and y.x.len == 1 and x.x[0].a == y.x[0].a and x.x[0].b == y.x[0].b:
+    result.x.add LeXplusC(a: x.x[0].a, b: x.x[0].b, c: max(x.x[0].c, y.x[0].c))
+    return
   let bx = tightest(x)
   let by = tightest(y)
-  var chainsX = initTable[VarId, Table[VarId, xint]]()
-  var chainsY = initTable[VarId, Table[VarId, xint]]()
+  var chainsX = default(Table[VarId, Table[VarId, xint]])
+  var chainsY = default(Table[VarId, Table[VarId, xint]])
+  let nan = createNaN()
   for key, c in bx:
-    if key in by:
-      result.x.add LeXplusC(a: key[0], b: key[1], c: max(c, by.getOrDefault(key)))
+    let yc = by.getOrDefault(key, nan)
+    if not yc.isNaN:
+      result.x.add LeXplusC(a: key[0], b: key[1], c: max(c, yc))
     else:
       let d = derivedBound(y, chainsY, key[0], key[1])
       if not d.isNaN:

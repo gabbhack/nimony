@@ -226,6 +226,7 @@ type
     derivedKeys: seq[string]           # parallel to `derivedRoots`: the location key
     derivedRoots: seq[SymId]           # derived VarId -> the variable it hangs
                                        # off, which is what a write invalidates
+    derivedByRoot: Table[SymId, seq[int]] # root SymId -> indices into `derivedRoots`/`derivedKeys`
     accessors: Table[SymId, AccessorInfo] # routines that are just `result = path`
     lifter: ref LiftingCtx             # asks a type for its `=destroy`
     rereading: bool                    # a store reads facts off a value that
@@ -366,17 +367,17 @@ proc noWrap(c: var FirContext; n: Cursor): bool
 proc assumableCompare(c: var FirContext; n: Cursor; rd: Reading): bool
 
 func freshCall(): CallContext {.inline.} =
-  CallContext(stepped: InvalidVarId, olds: initTable[string, VarId]())
+  CallContext(stepped: InvalidVarId, olds: default(Table[string, VarId]))
 
 func plainReading(): Reading {.inline.} =
   ## A proposition that names what it is about.
-  Reading(args: initTable[SymId, Cursor](), results: initTable[SymId, VarId](),
-          olds: initTable[string, VarId](), own: true)
+  Reading(args: default(Table[SymId, Cursor]), results: default(Table[SymId, VarId]),
+          olds: default(Table[string, VarId]), own: true)
 
 func ownReading(c: FirContext): Reading {.inline.} =
   ## A proposition of the routine being analysed: `old(e)` is the snapshot
   ## taken on entry.
-  Reading(args: initTable[SymId, Cursor](), results: initTable[SymId, VarId](),
+  Reading(args: default(Table[SymId, Cursor]), results: default(Table[SymId, VarId]),
           olds: c.p.ownOlds, own: true)
 
 proc extractSymId(n: Cursor): SymId {.inline.} =
@@ -1328,9 +1329,12 @@ func derivedIdOf(c: var FirContext; key: string; root: SymId): VarId =
   if c.derivedIds.hasKey(key):
     result = c.derivedIds.getOrDefault(key)
   else:
+    let idx = c.derivedRoots.len
     c.derivedRoots.add root
     c.derivedKeys.add key
-    result = VarId(FirstDerivedVarId - (c.derivedRoots.len - 1))
+    if root != NoSymId:
+      c.derivedByRoot.mgetOrPut(root, @[]).add idx
+    result = VarId(FirstDerivedVarId - idx)
     c.derivedIds[key] = result
 
 proc invalidateDerivedFrom(c: var FirContext; root: SymId) =
@@ -1340,8 +1344,8 @@ proc invalidateDerivedFrom(c: var FirContext; root: SymId) =
   ## `best.thing == h.thing` and `h.thing < 3`, a new `h` must leave
   ## `best.thing < 3` behind. Every location of `root` goes, so what remains
   ## mentions none of them.
-  for i in 0 ..< c.derivedRoots.len:
-    if c.derivedRoots[i] == root:
+  if c.derivedByRoot.hasKey(root):
+    for i in c.derivedByRoot.getOrQuit(root):
       projectOut(c.facts, VarId(FirstDerivedVarId - i))
 
 func isElementWrite(n: Cursor): bool {.inline.} =
@@ -1445,9 +1449,26 @@ proc invalidateAllDerived(c: var FirContext) =
   ## any derived location. A slot without a root is the analysis's own
   ## (`#boundvalue`, an `old(…)` snapshot) and names no location a write
   ## reaches.
-  for i in 0 ..< c.derivedRoots.len:
-    if c.derivedRoots[i] != NoSymId:
-      invalidateFactsAbout(c.facts, VarId(FirstDerivedVarId - i))
+  if c.derivedRoots.len == 0: return
+  var vars = default(HashSet[VarId])
+  for i in 0 ..< c.facts.len:
+    let a = c.facts[i].a
+    let b = c.facts[i].b
+    if int(a) <= FirstDerivedVarId and c.derivedRoots[FirstDerivedVarId - int(a)] != NoSymId:
+      vars.incl a
+    if int(b) <= FirstDerivedVarId and c.derivedRoots[FirstDerivedVarId - int(b)] != NoSymId:
+      vars.incl b
+  for n in c.facts.nilFacts:
+    let v = if n.a == NilVarId: n.b else: n.a
+    if int(v) <= FirstDerivedVarId and c.derivedRoots[FirstDerivedVarId - int(v)] != NoSymId:
+      vars.incl v
+  for n in c.facts.neFacts:
+    if int(n.a) <= FirstDerivedVarId and c.derivedRoots[FirstDerivedVarId - int(n.a)] != NoSymId:
+      vars.incl n.a
+    if int(n.b) <= FirstDerivedVarId and c.derivedRoots[FirstDerivedVarId - int(n.b)] != NoSymId:
+      vars.incl n.b
+  for v in vars:
+    invalidateFactsAbout(c.facts, v)
 
 # --- Aliasing: barriers end what is known about shared variables ---
 #
@@ -1462,7 +1483,7 @@ proc forgetShared(c: var FirContext; spared: openArray[SymId] = []) =
   ## derived from it, goes; what the facts connected through it stays
   ## (`projectOut`). The `spared` variables are the ones the barrier writes by
   ## name, which is accounted for where the write is made.
-  var vars = initHashSet[VarId]() # collected first: `projectOut` edits the facts
+  var vars = default(HashSet[VarId]) # collected first: `projectOut` edits the facts
   for i in 0 ..< c.facts.len:
     for v in [c.facts[i].a, c.facts[i].b]:
       if int(v) > 0 or int(v) <= FirstDerivedVarId: vars.incl v
@@ -1671,7 +1692,7 @@ proc locationKey(c: var FirContext; n: Cursor; subst: Table[SymId, Cursor];
   if substitutes(c, n, subst):
     # an argument, an expression of the caller: none of its symbols is one
     # `subst` stands for
-    let noSubst = initTable[SymId, Cursor]()
+    let noSubst = default(Table[SymId, Cursor])
     return locationKey(c, argOf(c, n, subst), noSubst, root, key, steps, depth)
   let m = argOf(c, n, subst)
   let s = extractSymId(m)
@@ -1735,7 +1756,7 @@ proc locationKey(c: var FirContext; n: Cursor; subst: Table[SymId, Cursor];
     if subst.len == 0: return false
     var buf = createTokenBuf(16)
     addSubstituted(buf, m, subst)
-    let noSubst = initTable[SymId, Cursor]()
+    let noSubst = default(Table[SymId, Cursor])
     result = locationKey(c, cursorAt(buf, 0), noSubst, root, key, steps, depth+1)
   else:
     result = false
@@ -1744,18 +1765,19 @@ proc staleAfter(c: var FirContext; dest: Cursor; root: SymId): seq[VarId] =
   ## The derived locations a write to the location `dest`, rooted at `root`,
   ## may change: what lies under it, not its siblings — `a.trunc = true` says
   ## nothing about `a.nd`.
+  result = @[]
+  if not c.derivedByRoot.hasKey(root): return
   var r = NoSymId
   var key = ""
   var steps = 0
-  let noSubst = initTable[SymId, Cursor]()
+  let noSubst = default(Table[SymId, Cursor])
   # A loop's pre-scan runs before the body's locals are registered: the type of
   # a path rooted at one of them cannot be asked for yet.
   let precise = localInfoOf(c, root).kind != NoSym and
     locationKey(c, storedLocation(c, dest), noSubst, r, key, steps, 0) and
     r == root and steps > 0
-  result = @[]
-  for i in 0 ..< c.derivedRoots.len:
-    if c.derivedRoots[i] == root and (not precise or keyUnder(c.derivedKeys[i], key)):
+  for i in c.derivedByRoot.getOrQuit(root):
+    if not precise or keyUnder(c.derivedKeys[i], key):
       result.add VarId(FirstDerivedVarId - i)
 
 proc invalidateWrittenPath(c: var FirContext; dest: Cursor; root: SymId) =
@@ -1845,7 +1867,7 @@ proc locationVarId(c: var FirContext; n: Cursor; subst: Table[SymId, Cursor]): V
   ## The `VarId` standing for the location `n` denotes, or `InvalidVarId`.
   if substitutes(c, n, subst):
     # an argument is read in the caller's scope, with no substitution
-    let noSubst = initTable[SymId, Cursor]()
+    let noSubst = default(Table[SymId, Cursor])
     return locationVarId(c, argOf(c, n, subst), noSubst)
   var root = NoSymId
   var key = ""
@@ -1874,7 +1896,7 @@ proc locationVarId(c: var FirContext; n: Cursor; subst: Table[SymId, Cursor]): V
 proc plainLocationVarId(c: var FirContext; n: Cursor): VarId =
   ## `locationVarId` for an expression written in the scope being analysed, so
   ## no parameter substitution is in flight.
-  let noSubst = initTable[SymId, Cursor]()
+  let noSubst = default(Table[SymId, Cursor])
   result = locationVarId(c, n, noSubst)
 
 proc offsetAccessor(c: var FirContext; n: Cursor; subst: Table[SymId, Cursor];
@@ -2121,9 +2143,10 @@ proc invalidateViewElements(c: var FirContext; root: SymId) =
   ## A `var openArray` handed to a call: its elements are anyone's guess
   ## afterwards, its length is not.
   invalidateFactsAbout(c.facts, getVarId(c, root))
-  for i in 0 ..< c.derivedRoots.len:
-    if c.derivedRoots[i] == root and not isViewLen(c, i, root):
-      invalidateFactsAbout(c.facts, VarId(FirstDerivedVarId - i))
+  if c.derivedByRoot.hasKey(root):
+    for i in c.derivedByRoot.getOrQuit(root):
+      if not isViewLen(c, i, root):
+        invalidateFactsAbout(c.facts, VarId(FirstDerivedVarId - i))
 
 proc varResultRoot(c: var FirContext; dest: Cursor): SymId =
   ## `data[i].key = v`: a path over the `var T` a call returns. By the language
@@ -2237,28 +2260,42 @@ proc impliesHere(c: var FirContext; fact: LeXplusC): bool =
   # but only once the declared range takes part in the closure as facts.
   result = false
   if c.declaredRange.len > 0:
-    var extended = c.facts
-    for v, r in c.declaredRange:
-      extended.add query(VarId(0), v, -r.lo)
-      extended.add query(v, VarId(0), r.hi)
-    result = implies(extended, fact)
+    var seen = default(HashSet[VarId])
+    for v in [fact.a, fact.b]:
+      if c.declaredRange.hasKey(v): seen.incl v
+    for i in 0 ..< c.facts.len:
+      for v in [c.facts[i].a, c.facts[i].b]:
+        if c.declaredRange.hasKey(v): seen.incl v
+    if seen.len > 0:
+      var extended = c.facts
+      for v in seen:
+        let r = c.declaredRange.getOrQuit(v)
+        extended.add query(VarId(0), v, -r.lo)
+        extended.add query(v, VarId(0), r.hi)
+      result = implies(extended, fact)
 
 proc impliesNoWrap(c: var FirContext; fact: LeXplusC): bool =
   ## `impliesHere`, with the bounds the locations' integer types state as well:
   ## the chain `i <= s.len - 1`, `s.len <= high(int)` is what keeps `i + 1`
   ## from wrapping. Only the types of locations the facts mention can take part.
   if impliesHere(c, fact): return true
-  var extended = c.facts
-  for v, r in c.declaredRange:
-    extended.add query(VarId(0), v, -r.lo)
-    extended.add query(v, VarId(0), r.hi)
-  var seen = initHashSet[VarId]()
+  if c.typeRange.len == 0: return false
+  var seenType = default(HashSet[VarId])
+  var seenDecl = default(HashSet[VarId])
   for v in [fact.a, fact.b]:
-    if c.typeRange.hasKey(v): seen.incl v
+    if c.typeRange.hasKey(v): seenType.incl v
+    if c.declaredRange.hasKey(v): seenDecl.incl v
   for i in 0 ..< c.facts.len:
     for v in [c.facts[i].a, c.facts[i].b]:
-      if c.typeRange.hasKey(v): seen.incl v
-  for v in seen:
+      if c.typeRange.hasKey(v): seenType.incl v
+      if c.declaredRange.hasKey(v): seenDecl.incl v
+  if seenType.len == 0: return false
+  var extended = c.facts
+  for v in seenDecl:
+    let r = c.declaredRange.getOrQuit(v)
+    extended.add query(VarId(0), v, -r.lo)
+    extended.add query(v, VarId(0), r.hi)
+  for v in seenType:
     let r = c.typeRange.getOrQuit(v)
     extended.add query(VarId(0), v, -r.lo)
     extended.add query(v, VarId(0), r.hi)
@@ -2473,7 +2510,7 @@ proc checkInRange(c: var FirContext; value: Cursor; lo, hi: xint;
   if sym == NoSymId and value.isTagLit and value.exprKind in CallKinds:
     let slot = derivedIdOf(c, "#boundvalue", NoSymId)
     invalidateFactsAbout(c.facts, slot)
-    assumeEnsures(c, value, slot, initTable[string, VarId]())
+    assumeEnsures(c, value, slot, default(Table[string, VarId]))
     let lowerE = query(VarId(0), slot, -lo)
     let upperE = query(slot, VarId(0), hi)
     let ok = (not needLo or implies(c.facts, lowerE)) and
@@ -2990,7 +3027,7 @@ proc rightHandSide(c: var FirContext; pc: var Cursor; fact: var LeXplusC;
     analyseIfDerived(c, pc, call)
     skip pc
     result = true
-  elif (var ov = VarId(0); var ok = zero(); offsetAccessor(c, pc, initTable[SymId, Cursor](), ov, ok)):
+  elif (var ov = VarId(0); var ok = zero(); offsetAccessor(c, pc, default(Table[SymId, Cursor]), ov, ok)):
     fact.b = ov
     fact.c = fact.c + ok
     skip pc
@@ -3124,7 +3161,7 @@ proc translateCond(c: var FirContext; pc: var Cursor; kind: var CondKind;
     result.a = la
     analyseIfDerived(c, r, call)
     skip r
-  elif (var ov = VarId(0); var ok = zero(); offsetAccessor(c, r, initTable[SymId, Cursor](), ov, ok)):
+  elif (var ov = VarId(0); var ok = zero(); offsetAccessor(c, r, default(Table[SymId, Cursor]), ov, ok)):
     # `high(s) <= b + c` is `s.len <= b + c + 1`
     result.a = ov
     result.c = result.c - ok
@@ -4144,10 +4181,15 @@ proc assumeEnsures(c: var FirContext; call: Cursor; resultVar: VarId;
   var fnType = skipProcTypeToParams(getType(c.typeCache, fn))
   if not fnType.isParamsTag: return
 
-  # the proposition names the callee's parameters; bind them to the arguments
-  var subst = initTable[SymId, Cursor]()
   let paramsStart = fnType
-  var p = fnType
+  skip fnType # params
+  skip fnType # return type
+  let ens = extractPragma(fnType, EnsuresP)
+  if cursorIsNil(ens) or ens.exprKind != ExprX: return
+
+  # the proposition names the callee's parameters; bind them to the arguments
+  var subst = default(Table[SymId, Cursor])
+  var p = paramsStart
   p = sub(p)
   var arg = fn
   skip arg # past the callee
@@ -4155,12 +4197,6 @@ proc assumeEnsures(c: var FirContext; call: Cursor; resultVar: VarId;
     let param = takeLocal(p, SkipFinalParRi)
     subst[param.name.symId] = arg
     skip arg
-
-  fnType = paramsStart
-  skip fnType # params
-  skip fnType # return type
-  let ens = extractPragma(fnType, EnsuresP)
-  if cursorIsNil(ens) or ens.exprKind != ExprX: return
 
   # `(expr (result :r . . T .) <cond>)`, and the wrapper nests once per
   # sem-check of the declaration — see `finalir.forRangeAssumes`.
@@ -4176,7 +4212,7 @@ proc assumeEnsures(c: var FirContext; call: Cursor; resultVar: VarId;
     cond = inner
   if resultSyms.len == 0: return
 
-  var rd = Reading(args: subst, results: initTable[SymId, VarId](), olds: olds)
+  var rd = Reading(args: subst, results: default(Table[SymId, VarId]), olds: olds)
   for rs in resultSyms:
     rd.results[rs] = resultVar
   bindResultPaths(c, rd, resultSyms, resultSym)
@@ -4734,11 +4770,14 @@ proc analyseCallArgs(c: var FirContext; n: var Cursor; call: var CallContext;
   skip fnPragmas # params
   skip fnPragmas # return type
   let isSync = hasPragma(fnPragmas, SyncP)
+  let req = extractPragma(fnPragmas, RequiresP)
+  let ens = extractPragma(fnPragmas, EnsuresP)
+  let needsParamMap = not cursorIsNil(req) or not cursorIsNil(ens)
   traverseExpr c, n, call # the `fn` itself
   let paramsStart = fnType
   var byRefFirst = firstParamPassedByRef(fnType)
   fnType = sub(fnType)
-  var paramMap = initTable[SymId, Cursor]()
+  var paramMap = default(Table[SymId, Cursor])
   # Collect argument paths for aliasing check
   let args = n
   var needsBorrowCheck = false
@@ -4761,7 +4800,8 @@ proc analyseCallArgs(c: var FirContext; n: var Cursor; call: var CallContext;
     # substituting it for the parameter below. Saved before `traverseExpr`
     # advances `n`; the input buffer is never rewritten, so the cursor stays
     # valid for the rest of the call.
-    paramMap[param.name.symId] = n
+    if needsParamMap:
+      paramMap[param.name.symId] = n
     modes.add(if passedByPointer(c, param, byRefFirst): amByPointer else: amByValue)
     byRefFirst = false
     let pk = param.typ.typeKind
@@ -4849,9 +4889,8 @@ proc analyseCallArgs(c: var FirContext; n: var Cursor; call: var CallContext;
   fnType = paramsStart; skip fnType
   skip fnType # skip return type
   # now we have the pragmas:
-  let req = extractPragma(fnType, RequiresP)
-  var rd = Reading(args: paramMap, results: initTable[SymId, VarId](),
-                   olds: initTable[string, VarId]())
+  var rd = Reading(args: paramMap, results: default(Table[SymId, VarId]),
+                   olds: default(Table[string, VarId]))
   if not cursorIsNil(req):
     # A precondition is judged on the state at *entry*, so this must run before
     # the mutation below invalidates it.
@@ -4861,7 +4900,6 @@ proc analyseCallArgs(c: var FirContext; n: var Cursor; call: var CallContext;
       if not c.provenCalls.containsOrIncl(pos) and c.assumedSteps.len > 0:
         c.proofLog.add (ProvenCall, pos)
   # So is every `old(e)` of the postcondition.
-  let ens = extractPragma(fnType, EnsuresP)
   if not cursorIsNil(ens):
     snapshotOlds c, ens, rd
   # `inc i` *shifts* what is known about `i`; it does not erase it. Without
@@ -5222,13 +5260,13 @@ proc addFieldFacts(c: var FirContext; root: SymId; key: string; value: Cursor;
     if src != NoSymId and src != root and isValueObject(c, getType(c.typeCache, v)):
       let srcKey = "v" & $uint32(src)
       keyFieldLocations(c, src, srcKey, getType(c.typeCache, v), depth)
-      let known = c.derivedRoots.len # the loop adds `root`'s own paths
-      for i in 0 ..< known:
-        let k = c.derivedKeys[i]
-        if c.derivedRoots[i] == src and k.len > srcKey.len and
-            k[srcKey.len] == '.' and k.startsWith(srcKey):
-          let loc = derivedIdOf(c, key & k.substr(srcKey.len), root)
-          addAsgnFact c, query(loc, VarId(FirstDerivedVarId - i), zero())
+      if c.derivedByRoot.hasKey(src):
+        let indices = c.derivedByRoot.getOrQuit(src) # copy: the loop adds `root`'s own paths
+        for i in indices:
+          let k = c.derivedKeys[i]
+          if k.len > srcKey.len and k[srcKey.len] == '.' and k.startsWith(srcKey):
+            let loc = derivedIdOf(c, key & k.substr(srcKey.len), root)
+            addAsgnFact c, query(loc, VarId(FirstDerivedVarId - i), zero())
 
 proc storeFieldFacts(c: var FirContext; root: SymId; value: Cursor) =
   ## The fields of a value stored into the plain variable `root`, as locations
@@ -5614,8 +5652,8 @@ proc traverseIte(c: var FirContext; n: var Cursor) =
 # contract checking usable on hand-written loops.
 
 func initLoopWrites(): LoopWrites =
-  LoopWrites(kinds: initTable[VarId, IvKind](), nonNeg: initHashSet[VarId](),
-             namedBy: initTable[SymId, int](), assumed: initHashSet[VarId](),
+  LoopWrites(kinds: default(Table[VarId, IvKind]), nonNeg: default(HashSet[VarId]),
+             namedBy: default(Table[SymId, int]), assumed: default(HashSet[VarId]),
              pendingStep: InvalidVarId)
 
 func joinIv(a, b: IvKind): IvKind =
@@ -5634,12 +5672,12 @@ func noteWrite(w: var LoopWrites; v: VarId; kind: IvKind) =
   else:
     w.kinds[v] = kind
 
-func noteDerivedOf(c: var FirContext; w: var LoopWrites; root: SymId; keep: VarId) =
+proc noteDerivedOf(c: var FirContext; w: var LoopWrites; root: SymId; keep: VarId) =
   ## Writing a location disturbs everything derived from the same root: after
   ## `s = other`, `s.len` is anyone's guess — unless the write is a call whose
   ## `.ensures` says otherwise (`w.preserved`).
-  for i in 0 ..< c.derivedRoots.len:
-    if c.derivedRoots[i] == root:
+  if c.derivedByRoot.hasKey(root):
+    for i in c.derivedByRoot.getOrQuit(root):
       let v = VarId(FirstDerivedVarId - i)
       if v != keep and v notin w.preserved: noteWrite(w, v, ivUnknown)
 
@@ -5906,8 +5944,8 @@ proc scanLoopWrites(c: var FirContext; n: var Cursor; w: var LoopWrites) =
         # a view passed as a view keeps its length, through the `(unknown …)`
         # that follows the call too
         let viewRoot = extractSymId(r)
-        if viewRoot != NoSymId:
-          for i in 0 ..< c.derivedRoots.len:
+        if viewRoot != NoSymId and c.derivedByRoot.hasKey(viewRoot):
+          for i in c.derivedByRoot.getOrQuit(viewRoot):
             if isViewLen(c, i, viewRoot): w.preserved.add VarId(FirstDerivedVarId - i)
       if writes and sym != NoSymId:
         let info = getLocalInfo(c.typeCache, sym)
@@ -6086,8 +6124,8 @@ proc analyseLoopBody(c: var FirContext; n: var Cursor; iterBarrier = false;
   # only what this body breaks, and they are merged back at the end. A
   # `move` rather than a copy of the set.
   var outerBroken = move c.brokenSteps
-  c.brokenSteps = initHashSet[VarId]()
-  var demoted = initHashSet[VarId]()
+  c.brokenSteps = default(HashSet[VarId])
+  var demoted = default(HashSet[VarId])
   var added: seq[VarId] = @[]   # this loop's own `assumedSteps`, undone after
   var cp = base
   while true:
@@ -6743,7 +6781,7 @@ proc traverseProc(c: var FirContext; n: var Cursor; nested: bool) =
   # cannot inherit a statement from whatever came before it.
   var p = ProcCon(flow: initFlowState(), tr: initFlowTracker(),
                   currentProcStart: decl, stmtContext: decl.info,
-                  ownOlds: initTable[string, VarId]())
+                  ownOlds: default(Table[string, VarId]))
   # Seed with the enclosing init-set only for genuinely nested procs (closures),
   # so a captured outer local stays initialized inside the closure body. A
   # top-level proc must not inherit the whole module-level init-set: those syms
@@ -6751,10 +6789,29 @@ proc traverseProc(c: var FirContext; n: var Cursor; nested: bool) =
   # statement": another proc's body, or a top-level statement such as a
   # `block` whose locals an inline iterator may use (#2555). A nested routine
   # also keeps what the enclosing one shares: it reaches it too.
+  var outerDerivedIds = default(Table[string, VarId])
+  var outerDerivedKeys: seq[string] = @[]
+  var outerDerivedRoots: seq[SymId] = @[]
+  var outerDerivedByRoot = default(Table[SymId, seq[int]])
+  var outerDerivedDecl: seq[(VarId, RangeBounds)] = @[]
+  var outerDerivedType: seq[(VarId, RangeBounds)] = @[]
   if nested:
     inheritInits(p.flow, c.p.flow)
     p.aliased = c.p.aliased
     p.aliasInits = c.p.aliasInits
+  else:
+    outerDerivedIds = move c.derivedIds
+    outerDerivedKeys = move c.derivedKeys
+    outerDerivedRoots = move c.derivedRoots
+    outerDerivedByRoot = move c.derivedByRoot
+    for i in 0 ..< outerDerivedRoots.len:
+      let v = VarId(FirstDerivedVarId - i)
+      if c.declaredRange.hasKey(v):
+        outerDerivedDecl.add (v, c.declaredRange.getOrQuit(v))
+        c.declaredRange.del v
+      if c.typeRange.hasKey(v):
+        outerDerivedType.add (v, c.typeRange.getOrQuit(v))
+        c.typeRange.del v
   var outer = move c.p
   c.p = ensureMove p
   let procStart = n
@@ -6861,6 +6918,19 @@ proc traverseProc(c: var FirContext; n: var Cursor; nested: bool) =
     skip n
   n = procStart; skip n
   c.p = ensureMove outer
+  if not nested:
+    for i in 0 ..< c.derivedRoots.len:
+      let v = VarId(FirstDerivedVarId - i)
+      c.declaredRange.del v
+      c.typeRange.del v
+    c.derivedIds = move outerDerivedIds
+    c.derivedKeys = move outerDerivedKeys
+    c.derivedRoots = move outerDerivedRoots
+    c.derivedByRoot = move outerDerivedByRoot
+    for it in outerDerivedDecl:
+      c.declaredRange[it[0]] = it[1]
+    for it in outerDerivedType:
+      c.typeRange[it[0]] = it[1]
 
 proc traversePragmaBlock(c: var FirContext; n: var Cursor; call: var CallContext) =
   let oldAssumeSync = c.assumeSync
@@ -7214,7 +7284,7 @@ proc emitRequiresWrapper(dest: var TokenBuf; decl: Cursor; v: Verdicts) =
   ##   (result :r T .) (asgn r (call body p1 … pn)) (ret r)
   ##
   ## the same shape sem produces for a one-call body.
-  var noRen = initTable[SymId, SymId]()
+  var noRen = default(Table[SymId, SymId])
   var n = decl
   let r = asRoutine(decl, SkipInclBody)
   let name = r.name.symId
@@ -7273,7 +7343,7 @@ proc applyVerdictsTopLevel(dest: var TokenBuf; n: var Cursor; v: Verdicts;
     emitRequiresWrapper dest, decl, v
     skip n
   else:
-    var noRen = initTable[SymId, SymId]()
+    var noRen = default(Table[SymId, SymId])
     copyWithVerdicts dest, n, v, noRen
 
 proc applyVerdicts(buf: var TokenBuf; dischargedIndexes, provenCalls: HashSet[int];
@@ -7311,12 +7381,12 @@ proc analyzeFinalIr*(finalBuf: var TokenBuf; moduleSuffix: string; features: set
     typeCache: createTypeCache(bits),
     moduleSuffix: moduleSuffix,
     p: ProcCon(tr: initFlowTracker(), flow: initFlowState(),
-               ownOlds: initTable[string, VarId]()),
-    forBinders: initHashSet[SymId](),
-    declaredRange: initTable[VarId, RangeBounds](),
-    typeRange: initTable[VarId, RangeBounds](),
-    assumedSteps: initHashSet[VarId](),
-    brokenSteps: initHashSet[VarId](),
+               ownOlds: default(Table[string, VarId])),
+    forBinders: default(HashSet[SymId]),
+    declaredRange: default(Table[VarId, RangeBounds]),
+    typeRange: default(Table[VarId, RangeBounds]),
+    assumedSteps: default(HashSet[VarId]),
+    brokenSteps: default(HashSet[VarId]),
     verbose: verbose,
     features: features,
     bits: bits,
