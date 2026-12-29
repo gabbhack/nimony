@@ -96,3 +96,9 @@ block:
   assert a.pop(3, v) and v == 3
   assert o.pop(3, v) and v == 3
   assert not a.hasKey(3) and not o.hasKey(3)
+  assert a.getPtr(9) != nil and a.getPtr(9)[] == 9
+  let idx = a.findIndex(9)
+  assert idx >= 0
+  a.mvalAt(idx) = 99
+  assert a.getPtr(9)[] == 99
+  assert a.getPtr(999) == nil and a.findIndex(999) == -1

@@ -162,3 +162,106 @@ block: # iteration order is reproducible: ascending within a trunk,
   var order: seq[int] = @[]
   for x in items(a): order.add x
   assert order == @[5000, 5001, 1, 3]
+
+block: # self-aliasing and empty-trunk edge cases in bulk ops
+  var s = toPackedSet([1, 63, 64, 511, 512, 10000, -1, -5000])
+  let orig = s
+  let ps = addr s
+  s.incl(ps[])
+  assert s == orig
+  assert s <= s
+  assert not (s < s)
+  assert union(s, s) == orig
+  assert intersection(s, s) == orig
+  assert difference(s, s).len == 0
+  assert symmetricDifference(s, s).len == 0
+  assert not disjoint(s, s)
+  s.excl(ps[])
+  assert s.len == 0
+  assert disjoint(s, s)
+
+  # Leftover all-zero trunks after excl must behave identically to absent trunks.
+  var withZeroTrunk = toPackedSet([1, 5000, 10000])
+  withZeroTrunk.excl(5000) # leaves an all-zero trunk for 5000
+  let clean = toPackedSet([1, 10000])
+  assert withZeroTrunk == clean
+  assert clean == withZeroTrunk
+  assert withZeroTrunk <= clean
+  assert clean <= withZeroTrunk
+  assert not (withZeroTrunk < clean)
+  assert not (clean < withZeroTrunk)
+  assert disjoint(withZeroTrunk, toPackedSet([5000]))
+  assert disjoint(toPackedSet([5000]), withZeroTrunk)
+  assert intersection(withZeroTrunk, toPackedSet([5000])).len == 0
+  assert difference(withZeroTrunk, clean).len == 0
+  assert difference(clean, withZeroTrunk).len == 0
+  assert symmetricDifference(withZeroTrunk, clean).len == 0
+  assert symmetricDifference(clean, withZeroTrunk).len == 0
+
+  # Multi-trunk sparse & dense algebra
+  var a = initPackedSet[int]()
+  var b = initPackedSet[int]()
+  for i in 0 ..< 600:
+    if i mod 2 == 0: a.incl i
+    if i mod 3 == 0: b.incl i
+  for i in 5000 ..< 5600:
+    if i mod 5 == 0: a.incl i
+    if i mod 7 == 0: b.incl i
+  a.incl 100_000
+  b.incl 200_000
+  # Create an all-zero trunk in both
+  a.incl 300_000; a.excl 300_000
+  b.incl 400_000; b.excl 400_000
+
+  let u = union(a, b)
+  let inter = intersection(a, b)
+  let diffAB = difference(a, b)
+  let diffBA = difference(b, a)
+  let sym = symmetricDifference(a, b)
+  assert u == union(b, a)
+  assert inter == intersection(b, a)
+  assert sym == union(diffAB, diffBA)
+  assert sym == difference(u, inter)
+  assert disjoint(diffAB, b)
+  assert disjoint(diffBA, a)
+  assert inter <= a and inter <= b
+  assert inter < a and inter < b
+  assert a < u and b < u
+  assert u.len == a.len + b.len - inter.len
+  assert sym.len == diffAB.len + diffBA.len
+
+  # Check items count matches len
+  var cnt = 0
+  for x in items(u):
+    assert x in u
+    inc cnt
+  assert cnt == u.len
+
+  # In-place excl both directions (smaller vs larger trunk counts)
+  var aCopy = a
+  aCopy.excl(b)
+  assert aCopy == diffAB
+  var tiny = toPackedSet([0, 6, 12, 100_000])
+  tiny.excl(a)
+  assert tiny.len == 0
+  var huge = u
+  huge.excl(toPackedSet([100_000, 200_000]))
+  assert 100_000 notin huge and 200_000 notin huge
+  assert huge.len == u.len - 2
+
+# --- CTFE (compile-time) evaluation of PackedSet bulk ops ---
+func ctfePackedSetCheck(): bool =
+  let a = toPackedSet([1, 2, 3, 5000])
+  let b = toPackedSet([3, 4, 5000, 10000])
+  let u = union(a, b)
+  let inter = intersection(a, b)
+  if u.len != 6: return false
+  if inter.len != 2: return false
+  if not (u == toPackedSet([1, 2, 3, 4, 5000, 10000])): return false
+  if not (inter == toPackedSet([3, 5000])): return false
+  true
+
+const CtfePackedSetOk = ctfePackedSetCheck()
+when not CtfePackedSetOk:
+  {.error: "CTFE PackedSet check failed".}
+assert CtfePackedSetOk

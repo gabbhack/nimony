@@ -441,3 +441,30 @@ block:
       assert t.pop(ClumpKey(value: i), v) and v == i * 2
       assert o.pop(ClumpKey(value: i), v) and v == i * 2
   assert t.len == 0 and o.len == 0
+
+block:
+  # Single-lookup helpers: getPtr, findIndex, mvalAt (tiny and hash-indexed tables).
+  var t = initTable[int, int]()
+  assert t.getPtr(1) == nil
+  assert t.findIndex(1) == -1
+  for i in 0 ..< 3:
+    t[i] = i * 10
+  let pTiny = t.getPtr(2)
+  assert pTiny != nil and pTiny[] == 20
+  let idxTiny = t.findIndex(2)
+  assert idxTiny >= 0
+  t.mvalAt(idxTiny) = 25
+  assert t.getPtr(2)[] == 25
+  t.del(2)
+  assert t.getPtr(2) == nil and t.findIndex(2) == -1 and t.len == 2
+
+  for i in 2 ..< 30:
+    t[i] = i * 10
+  assert t.len == 30
+  let idxHit = t.findIndex(29)
+  assert idxHit >= 0
+  t.mvalAt(idxHit) = 295
+  assert t.getPtr(29) != nil and t.getPtr(29)[] == 295
+  assert t.getPtr(999) == nil and t.findIndex(999) == -1
+  for i in 0 ..< 29:
+    assert t.getPtr(i)[] == i * 10

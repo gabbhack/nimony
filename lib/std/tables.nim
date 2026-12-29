@@ -138,6 +138,28 @@ func hasKeyOrPut*[K: Keyable, V](t: var Table[K, V]; key: K; val: V): bool =
     rawPut(t, key, val, hc)
     result = false
 
+func getPtr*[K: Keyable, V](t: Table[K, V]; k: K): ptr V {.inline.} =
+  ## Returns a pointer to `k`'s value, or `nil` when `k` is absent.
+  let hc = readHash(t, k)
+  let idx = rawGet(t, k, hc)
+  if idx >= 0:
+    addr t.data[idx][1]
+  else:
+    nil
+
+func findIndex*[K: Keyable, V](t: Table[K, V]; k: K): int {.inline,
+    ensures: result < t.data.len.} =
+  ## Returns `k`'s internal dense index, or `-1` when `k` is absent.
+  ## Pair with `mvalAt` for single-lookup mutation in `.noSideEffect` (`func`)
+  ## contexts where mutating through a raw pointer is disallowed.
+  let hc = readHash(t, k)
+  rawGet(t, k, hc)
+
+func mvalAt*[K, V](t: var Table[K, V]; idx: int): var V {.inline,
+    requires: 0 <= idx and idx < t.data.len.} =
+  ## Returns a mutable reference to the value at an index returned by `findIndex`.
+  t.data[idx][1]
+
 func getOrDefault*[K: Keyable, V: HasDefault](t: Table[K, V]; k: K): V =
   let hc = readHash(t, k)
   let idx = rawGet(t, k, hc)
