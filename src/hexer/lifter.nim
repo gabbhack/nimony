@@ -80,6 +80,8 @@ type
     cyclicRefs: Table[string, bool] ## `canFormCycle` per ref type
     tracedTypes: Table[SymId, bool]  ## `needsTrace` per nominal type
     cellOps: Table[string, SymId]    ## the cell operation per ref type
+    trivialCache: array[AttachedOp, Table[SymId, bool]] ## `isTrivial` per nominal type
+    trivialCacheErrLen: int          ## `errorInstances.len` when `trivialCache` was populated
 
 # A `.closure` proctype is hooked as the (fn, env) pair it is at runtime
 # (`closuretypes.loweredClosureType`): in the frontend, before lambdalifting,
@@ -121,6 +123,12 @@ proc loadHook(c: var LiftingCtx; op: AttachedOp; s: SymId): SymId =
       else:
         c.nominalTypeToHook[op][s] = result
 
+proc syncTrivialCache(c: var LiftingCtx) {.inline.} =
+  if c.errorInstances.len != c.trivialCacheErrLen:
+    for op in AttachedOp:
+      c.trivialCache[op].clear()
+    c.trivialCacheErrLen = c.errorInstances.len
+
 proc hasDestroyHook*(c: var LiftingCtx; typ: TypeCursor): bool =
   ## Specifically checks whether `typ` has a `=destroy` hook reachable.
   ## Unlike `isTrivial`, this does not depend on the lifter's current
@@ -129,12 +137,18 @@ proc hasDestroyHook*(c: var LiftingCtx; typ: TypeCursor): bool =
   ## types that define `=destroy` but no `=dup`/`=copy` (e.g. TokenBuf).
   if typ.kind == Symbol:
     let s = typ.symId
+    c.syncTrivialCache()
+    if c.trivialCache[attachedDestroy].hasKey(s):
+      return not c.trivialCache[attachedDestroy].getOrQuit(s)
     if c.nominalTypeToHook[attachedDestroy].hasKey(s):
+      c.trivialCache[attachedDestroy][s] = false
       return true
     if c.frontendHooks != nil and c.frontendHooks[].hasKey(s):
       if c.frontendHooks[].getOrQuit(s).a[attachedDestroy] != SymId(0):
+        c.trivialCache[attachedDestroy][s] = false
         return true
     if tryLoadHook(attachedDestroy, s) != SymId(0):
+      c.trivialCache[attachedDestroy][s] = false
       return true
     let saved = c.op
     c.op = attachedDestroy
@@ -549,12 +563,19 @@ proc isTrivial*(c: var LiftingCtx; typ: TypeCursor): bool =
     c.op = attachedSink
     return result
   if typ.kind == Symbol:
-    let res = tryLoadSym(typ.symId)
+    let s = typ.symId
+    c.syncTrivialCache()
+    if c.trivialCache[c.op].hasKey(s):
+      return c.trivialCache[c.op].getOrQuit(s)
+    let res = tryLoadSym(s)
     if res.status == LacksNothing:
-      if hasHook(c, typ.symId): return false
-      return isTrivialTypeDecl(c, res.decl)
+      result =
+        if hasHook(c, s): false
+        else: isTrivialTypeDecl(c, res.decl)
+      c.trivialCache[c.op][s] = result
+      return result
     else:
-      bug "could not load: " & pool.symString(typ.symId)
+      bug "could not load: " & pool.symString(s)
 
   case typ.typeKind
   of IntT, UIntT, FloatT, BoolT, CharT, PtrT,
@@ -666,7 +687,11 @@ proc rememberFrontendHook(c: var LiftingCtx; op: AttachedOp; s: SymId;
   ## this runs in the compiler's own sem pass, where `Table.[]` is `.raises`
   ## and no handler is in scope.
   if c.frontendHooks != nil and hook != SymId(0):
-    c.frontendHooks[].mgetOrPut(s, HooksPerType()).a[op] = hook
+    let slot = addr c.frontendHooks[].mgetOrPut(s, HooksPerType()).a[op]
+    if slot[] != hook:
+      slot[] = hook
+      for k in AttachedOp:
+        c.trivialCache[k].clear()
 
 proc requestLifting(c: var LiftingCtx; op: AttachedOp; t: TypeCursor): SymId =
   if (t.isSymbol or t.isSymbolDef):

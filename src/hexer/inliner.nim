@@ -75,14 +75,6 @@ type
                                ## and growth budget
     banned*: bool              ## a veto no rule may lift: `.noinline`, no body,
                                ## importc, varargs
-  ModuleAnalysis = object
-    ## Hexer-stage scratch: the inlinable procs `analyzeModule` found, so
-    ## `hexerStage` knows which bodies to flatten. Importers never see
-    ## this type — they re-derive the same information from the `.c.nif` they
-    ## parse anyway (`indexProcBodies`).
-    ## (Not exported: `dce1` has an unrelated `ModuleAnalysis` and both
-    ## modules are imported together by `pipeline`.)
-    inlineInfo: Table[SymId, InlineInfo]
 
 const
   DefaultInlineInfo* = InlineInfo(size: 0, inlinable: false, forced: false,
@@ -274,6 +266,24 @@ const
     ## deep cascade is rarely a win and risks runaway growth.
 
 type
+  CalleeMeta = object
+    ## Immutable per-callee analysis facts, computed once per callee symbol on
+    ## first splice and reused across all call sites in the module.
+    pd: ProcDecl
+    pSyms: seq[SymId]
+    pTypes: seq[Cursor]
+    paramSet: HashSet[SymId]
+    bodyDefs: seq[SymId]
+    resultLocal: SymId
+    tailCopy: SymId
+    localFacts: LocalFacts
+    assigned: HashSet[SymId]
+    addrTaken: HashSet[SymId]
+    opaqueEffects: bool
+    readOnlyComputed: bool
+    callerReadOnly: bool
+    paramUses: Table[SymId, int]
+
   InlinerCtx = object
     moduleSuffix: string
     counter: int                            # fresh-name suffix
@@ -314,18 +324,22 @@ type
       # Module suffixes with no `.c.nif` to open (asked once, not per call).
     foreignInfo: Table[SymId, InlineInfo]
       # Cross-module policy verdicts, computed on first ask per callee.
+    calleeMeta: Table[SymId, ref CalleeMeta]
+      # Cached immutable analysis facts per spliced callee.
+    splicedScratch: array[MaxSpliceDepth, TokenBuf]
+    expandedScratch: array[MaxSpliceDepth, TokenBuf]
     inProgress: HashSet[SymId]
       # The procs being spliced right now (`spliceHere` adds the callee before
       # re-walking its splice and removes it after). Recursive inlining, direct
       # or mutual, would otherwise recurse forever; `prepareSplice` refuses a
       # callee in this set, and any chain longer than `MaxSpliceDepth`.
 
-func initInlinerCtx(moduleSuffix: string; src: ptr TokenBuf;
+proc initInlinerCtx(moduleSuffix: string; src: ptr TokenBuf;
                     stage: InlineStage; xnifDir: string): InlinerCtx =
   ## The stage's letter is woven into fresh local sym names (`` base`h.<n> ``,
   ## `` returnLabel`x.<n> ``), so a name shoggoth mints can never collide with
   ## a hexer-minted one that survives in the `.c.nif` body it is rewriting.
-  InlinerCtx(moduleSuffix: moduleSuffix, src: src,
+  result = InlinerCtx(moduleSuffix: moduleSuffix, src: src,
              bodies: initTable[SymId, int](),
              ownInfo: initTable[SymId, InlineInfo](),
              xnifDir: xnifDir,
@@ -334,7 +348,11 @@ func initInlinerCtx(moduleSuffix: string; src: ptr TokenBuf;
              foreign: initTable[string, ForeignModule](),
              noForeign: initHashSet[string](),
              foreignInfo: initTable[SymId, InlineInfo](),
+             calleeMeta: initTable[SymId, ref CalleeMeta](),
              inProgress: initHashSet[SymId]())
+  for i in 0 ..< MaxSpliceDepth:
+    result.splicedScratch[i] = createTokenBuf(0)
+    result.expandedScratch[i] = createTokenBuf(0)
 
 func growthBudget(bodySize: int): int =
   ## How many spliced tokens a proc of `bodySize` may absorb: it may about
@@ -461,8 +479,7 @@ proc lookupBody(c: var InlinerCtx; calleeSym: SymId; outCur: var Cursor): bool =
   ## long as the cursor is held; a foreign decl's buffer is owned by its
   ## `ForeignModule` besides. Returns false when we don't have a body for
   ## `calleeSym` (extern decl, missing `.c.nif`, etc.).
-  let modul = pool.symModule(calleeSym)
-  if modul == c.moduleSuffix:
+  if pool.symModuleIs(calleeSym, c.moduleSuffix):
     if calleeSym in c.bodies:
       outCur = cursorAt(c.src[], c.bodies.getOrQuit(calleeSym))
       return true
@@ -519,8 +536,7 @@ proc lookupInlineInfo(c: var InlinerCtx; calleeSym: SymId): InlineInfo =
   ## The callee's `InlineInfo`, or `DefaultInlineInfo` (not inlinable) when we
   ## have none — the callee is in another module we cannot find, is an extern
   ## with no body, or the policy declined it in `indexProcBodies`.
-  let modul = pool.symModule(calleeSym)
-  if modul == c.moduleSuffix:
+  if pool.symModuleIs(calleeSym, c.moduleSuffix):
     return c.ownInfo.getOrDefault(calleeSym, DefaultInlineInfo)
   if calleeSym in c.foreignInfo: return c.foreignInfo.getOrQuit(calleeSym)
   var decl = default(Cursor)
@@ -602,23 +618,6 @@ proc chargeSplice(c: var InlinerCtx; calleeSym: SymId) =
   ## Book the committed splice against the current caller's growth budget.
   let size = lookupInlineInfo(c, calleeSym).size
   c.growthLeft = max(0, c.growthLeft - max(size, 1))
-
-proc analyzeModule(buf: var TokenBuf): ModuleAnalysis =
-  result = ModuleAnalysis(inlineInfo: initTable[SymId, InlineInfo]())
-  var n = beginRead(buf)
-  var found: seq[(SymId, InlineInfo)] = @[]
-  if n.stmtKind == StmtsS:
-    n.into:
-      while n.hasMore:
-        if n.isTagLit and n.stmtKind == ProcS:
-          let nameCur = n.childCursor
-          if nameCur.isSymbolDef:
-            found.add((nameCur.symId, computeInlineInfo(n)))
-        skip n
-  applySmallTotalRule(buf, found)
-  for (sym, info) in found:
-    if info.inlinable:
-      result.inlineInfo[sym] = info
 
 proc collectParams(params: Cursor; outSyms: var seq[SymId];
 
@@ -1282,112 +1281,96 @@ proc bodyIsCallerReadOnly(c: var InlinerCtx; body: Cursor): bool =
       if not bodyIsCallerReadOnly(c, m): return false
       skip m
 
-proc bindingsFor(c: var InlinerCtx; pSyms: seq[SymId]; argCursors: seq[Cursor];
-                 body: Cursor; rename: Table[SymId, SymId]): Bindings =
+proc bindingsFor(c: var InlinerCtx; meta: ref CalleeMeta; argCursors: seq[Cursor];
+                 rename: Table[SymId, SymId]): Bindings =
   ## Bundle the param→fresh-sym rename with the set of params that can be
   ## replaced by their argument value (read-only, not addr-taken, substitutable
   ## argument) — those need no `(var :p = arg)` copy.
   result = Bindings(rename: rename, subst: initTable[SymId, Cursor]())
-  var paramSet = initHashSet[SymId]()
-  for s in pSyms: paramSet.incl s
-  var assigned = initHashSet[SymId]()
-  var addrTaken = initHashSet[SymId]()
-  var opaqueEffects = false
-  scanParamUsage(c, body, paramSet, assigned, addrTaken, opaqueEffects)
+  let pSyms = meta.pSyms
+  let opaqueEffects = meta.opaqueEffects
   # Two different "this body cannot disturb the caller" facts, for two
   # different substitutions — neither implies the other:
   #
-  # - `opaqueEffects` (above, free: it rides the same walk) is about writes
+  # - `opaqueEffects` (cached on `meta`: rides `scanParamUsage`) is about writes
   #   *through pointers*. It tolerates a write to a named global slot, so the
   #   address-taken substitution below is restricted to caller locals.
   # - `bodyIsCallerReadOnly` is about caller-observable memory at large: it
   #   forbids the global write, but tolerates calls that do not return. That is
   #   what a pure path argument needs to be stable across the splice.
-  var uses = initTable[SymId, int]()
   var callerReadOnly = false
   when PathArgSubstitution:
     var anyPathArg = false
     for i in 0 ..< pSyms.len:
-      if pSyms[i] notin assigned and pSyms[i] notin addrTaken and
+      if pSyms[i] notin meta.assigned and pSyms[i] notin meta.addrTaken and
          not argCursors[i].isSymbol and isPureValueArg(argCursors[i]):
         anyPathArg = true
         break
     if anyPathArg:
-      callerReadOnly = bodyIsCallerReadOnly(c, body)
-      if callerReadOnly: countParamUses(body, paramSet, uses)
+      if not meta.readOnlyComputed:
+        meta.callerReadOnly = bodyIsCallerReadOnly(c, meta.pd.body)
+        if meta.callerReadOnly:
+          meta.paramUses = initTable[SymId, int]()
+          countParamUses(meta.pd.body, meta.paramSet, meta.paramUses)
+        meta.readOnlyComputed = true
+      callerReadOnly = meta.callerReadOnly
   for i in 0 ..< pSyms.len:
-    if pSyms[i] in assigned:
+    if pSyms[i] in meta.assigned:
       continue                               # slot mutated → copy
     let arg = argCursors[i]
-    if pSyms[i] in addrTaken:
-      # The body takes the param's address — but if it provably never writes
-      # through any pointer (`opaqueEffects` false: no store the scan can't
-      # attribute to a named local slot, and no call), everything reachable
-      # through that address is only read, so the copy and the caller's own
-      # slot are indistinguishable and the copy can go. This is the SSO string
-      # case: `hashStr`/`[]`/`==` take `haddr s` purely to reach the packed
-      # bytes, and binding forced a whole-string copy per call plus an
-      # address-taken stack object that poisoned copyprop/CSE around every
-      # call site. The argument must be a bare local lvalue: `(haddr arg)` is
-      # spliced verbatim, so a literal or compound is unusable, and a global
-      # is excluded because the body may assign a global directly (that write
-      # targets a named slot, so it does not set `opaqueEffects`) — a local
-      # cannot be written by any means the scan admits.
+    if pSyms[i] in meta.addrTaken:
       if not opaqueEffects and arg.isSymbol and pool.symIsLocal(arg.symId):
         result.subst[pSyms[i]] = arg
       continue                               # else: address observed → copy
-    # A read-only param (value-stable per `scanParamUsage`) may be replaced by
-    # its argument at every use instead of bound to a fresh `(var)` copy.
-    # Constants are always stable. A bare *local* symbol is passed by
-    # reference, which the language allows for a by-value parameter. Globals
-    # are excluded — a nested call in the body could mutate one between uses,
-    # whereas the copy captured its entry value. `(deref S)` and `i + j` are
-    # re-evaluated at each use, so they need the caller locals they read to
-    # stay unchanged: the body writes no pointer and makes no call, or writes
-    # nothing the caller can observe.
     if isSubstitutableArg(arg) or isStableAddrArg(arg) or
        (arg.isSymbol and pool.symIsLocal(arg.symId)) or
        ((not opaqueEffects or callerReadOnly) and
         (isStableDerefArg(arg) or isLocalAffineArg(arg))):
       result.subst[pSyms[i]] = arg
     elif callerReadOnly and isPurePathArg(arg) and
-         uses.getOrDefault(pSyms[i]) <= MaxPathSubstUses:
-      # A compound lvalue (`(haddr (dot o f))`, `(at a i)`) or a global: stable
-      # here because this body writes nothing the caller can observe. Splicing
-      # it leaves `(deref (haddr (dot o f)))` at the use, which the rewrite
-      # engine's `deref_addr` rule folds back to `(dot o f)` — the same reason
-      # `isStableAddrArg` exists, now without the bare-symbol restriction.
+         meta.paramUses.getOrDefault(pSyms[i]) <= MaxPathSubstUses:
       result.subst[pSyms[i]] = arg
-    elif callerReadOnly and isPureValueArg(arg) and uses.getOrDefault(pSyms[i]) == 1:
-      # `vector(a.x - b.x, …)`: arithmetic used once, outside a loop, is still
-      # evaluated once at its use and needs no parameter local.
+    elif callerReadOnly and isPureValueArg(arg) and meta.paramUses.getOrDefault(pSyms[i]) == 1:
       result.subst[pSyms[i]] = arg
 
-proc seedRenameWalk(c: var InlinerCtx; n: var Cursor;
-                    rename: var Table[SymId, SymId]) =
-  ## Descend one ParLe subtree, minting a fresh sym for each SymbolDef,
-  ## advancing `n` past the subtree. `into` makes this bound-safe whether
-  ## the closing `)` is real or virtual (`virtualParRi`).
+proc collectBodyDefsWalk(n: var Cursor; seen: var HashSet[SymId];
+                         defs: var seq[SymId]) =
   n.into:
     while n.hasMore:
       case n.kind
       of SymbolDef:
-        if not rename.hasKey(n.symId):
-          rename[n.symId] = c.freshSym(n.symId)
+        if not seen.containsOrIncl(n.symId):
+          defs.add n.symId
         inc n
       of TagLit:
-        seedRenameWalk(c, n, rename)
+        collectBodyDefsWalk(n, seen, defs)
       else:
         inc n
 
-proc seedRenameFromBody(c: var InlinerCtx; body: Cursor;
-                       rename: var Table[SymId, SymId]) =
-  ## Walk every token in the body and mint a fresh sym for each
-  ## SymbolDef found, so local var declarations don't collide between
-  ## inline copies in the same scope.
-  if not body.isTagLit: return
-  var n = body
-  seedRenameWalk(c, n, rename)
+proc getCalleeMeta(c: var InlinerCtx; calleeSym: SymId): ref CalleeMeta =
+  if c.calleeMeta.hasKey(calleeSym):
+    return c.calleeMeta.getOrQuit(calleeSym)
+  var pcur = default(Cursor)
+  if not lookupBody(c, calleeSym, pcur):
+    return nil
+  var meta = new(CalleeMeta)
+  meta.pd = takeProcDecl(pcur)
+  collectParams(meta.pd.params, meta.pSyms, meta.pTypes)
+  meta.paramSet = initHashSet[SymId]()
+  for s in meta.pSyms: meta.paramSet.incl s
+  if meta.pd.body.isTagLit:
+    var seen = initHashSet[SymId]()
+    var n = meta.pd.body
+    collectBodyDefsWalk(n, seen, meta.bodyDefs)
+  meta.resultLocal = resultLocalOf(meta.pd.body, meta.pSyms)
+  if meta.resultLocal != SymId(0):
+    meta.tailCopy = tailCopySource(meta.pd.body, meta.resultLocal, meta.pSyms)
+  meta.localFacts = analyseLocals(meta.pd.body)
+  meta.assigned = initHashSet[SymId]()
+  meta.addrTaken = initHashSet[SymId]()
+  scanParamUsage(c, meta.pd.body, meta.paramSet, meta.assigned, meta.addrTaken, meta.opaqueEffects)
+  c.calleeMeta[calleeSym] = meta
+  result = meta
 
 when defined(inlinerStats):
   import std / [algorithm, syncio]
@@ -1412,15 +1395,13 @@ when defined(inlinerStats):
 type
   SpliceSite = object
     ## What `prepareSplice` resolved about one inlinable call: the callee, its
-    ## decl, its parameters and the cursors of the call's actual arguments.
+    ## cached `CalleeMeta`, and the cursors of the call's actual arguments.
     ## Resolving is split from emitting because a caller may have to write
     ## something of its own ahead of the splice (`trySpliceVarInit` re-emits the
     ## `(var …)` first) and must be able to refuse without having emitted
     ## anything.
     calleeSym: SymId
-    pd: ProcDecl
-    pSyms: seq[SymId]
-    pTypes: seq[Cursor]
+    meta: ref CalleeMeta
     argCursors: seq[Cursor]
 
 proc prepareSplice(c: var InlinerCtx; call: Cursor; site: var SpliceSite): bool =
@@ -1436,14 +1417,8 @@ proc prepareSplice(c: var InlinerCtx; call: Cursor; site: var SpliceSite): bool 
   if calleeSym in c.inProgress: return false # cycle guard
   if c.inProgress.len >= MaxSpliceDepth: return false
   if not shouldInlineCall(c, calleeSym, call): return false
-  var pcur = default(Cursor)
-  if not lookupBody(c, calleeSym, pcur): return false
-
-  site.calleeSym = calleeSym
-  site.pd = takeProcDecl(pcur)
-  site.pSyms = @[]
-  site.pTypes = @[]
-  collectParams(site.pd.params, site.pSyms, site.pTypes)
+  let meta = getCalleeMeta(c, calleeSym)
+  if meta == nil: return false
 
   # Arity check. `into` bounds the walk to the call's own subtree (its closing
   # `)` is virtual under virtualParRi).
@@ -1454,12 +1429,14 @@ proc prepareSplice(c: var InlinerCtx; call: Cursor; site: var SpliceSite): bool 
     while argScan.hasMore:
       skip argScan
       inc argCount
-  if argCount != site.pSyms.len: return false
+  if argCount != meta.pSyms.len: return false
 
-  site.argCursors = @[]
+  site.calleeSym = calleeSym
+  site.meta = meta
+  site.argCursors = newSeqOfCap[Cursor](meta.pSyms.len)
   var ac = probe
   inc ac                                   # past callee sym
-  for i in 0 ..< site.pSyms.len:
+  for i in 0 ..< meta.pSyms.len:
     site.argCursors.add ac
     skip ac
   result = true
@@ -1482,30 +1459,32 @@ proc emitSplice(c: var InlinerCtx; dest: var TokenBuf; site: SpliceSite;
   ## nowhere else, exactly as the call would have.
   ##
   ## Charges the caller's growth budget: every commit point goes through here.
+  let meta = site.meta
   var rename = initTable[SymId, SymId]()
-  for s in site.pSyms:
+  for s in meta.pSyms:
     rename[s] = c.freshSym(s)
-  seedRenameFromBody(c, site.pd.body, rename)
+  for s in meta.bodyDefs:
+    if not rename.hasKey(s):
+      rename[s] = c.freshSym(s)
 
   var resultLocal = SymId(0)
   var tailCopy = SymId(0)
   if forwardResult:
-    resultLocal = resultLocalOf(site.pd.body, site.pSyms)
+    resultLocal = meta.resultLocal
     if resultLocal != SymId(0):
       rename[resultLocal] = target         # overrides the seed walk's fresh sym
-      tailCopy = tailCopySource(site.pd.body, resultLocal, site.pSyms)
+      tailCopy = meta.tailCopy
       if tailCopy != SymId(0):
         rename[tailCopy] = target
 
   # The callee's locals now live in the caller under their new names: carry
   # over which of them are exposed, so a later splice into one of them (the
   # cascade re-walks this content) asks the right question.
-  let calleeFacts = analyseLocals(site.pd.body)
-  for s in calleeFacts.localSyms: c.callerFacts.addLocal rename.getOrDefault(s, s)
-  for s in site.pSyms: c.callerFacts.addLocal rename.getOrDefault(s, s)
-  for s in calleeFacts.exposedSyms: c.callerFacts.expose rename.getOrDefault(s, s)
+  for s in meta.localFacts.localSyms: c.callerFacts.addLocal rename.getOrDefault(s, s)
+  for s in meta.pSyms: c.callerFacts.addLocal rename.getOrDefault(s, s)
+  for s in meta.localFacts.exposedSyms: c.callerFacts.expose rename.getOrDefault(s, s)
 
-  var bnd = bindingsFor(c, site.pSyms, site.argCursors, site.pd.body, rename)
+  var bnd = bindingsFor(c, meta, site.argCursors, rename)
   bnd.dropDecl = resultLocal
   bnd.dropDecl2 = tailCopy
 
@@ -1513,17 +1492,17 @@ proc emitSplice(c: var InlinerCtx; dest: var TokenBuf; site: SpliceSite;
 
   # Param bindings: NIFC `(var :p_fresh <pragmas> <type> <value>)`. Substituted
   # params get no binding — their argument is spliced at each use.
-  for i in 0 ..< site.pSyms.len:
-    if bnd.subst.hasKey(site.pSyms[i]): continue
+  for i in 0 ..< meta.pSyms.len:
+    if bnd.subst.hasKey(meta.pSyms[i]): continue
     dest.addParLe TagId(VarS), info
-    dest.addSymDef rename.getOrQuit(site.pSyms[i]), info
+    dest.addSymDef rename.getOrQuit(meta.pSyms[i]), info
     dest.addDotToken()                     # pragmas
-    var t = site.pTypes[i]
+    var t = meta.pTypes[i]
     dest.takeTree t                        # parameter type
     dest.addSubtree site.argCursors[i]     # initializer
     dest.addParRi()                        # close (var …)
 
-  var body = site.pd.body
+  var body = meta.pd.body
   emitBody(c, dest, body, bnd, target)
 
   dest.addParRi()                          # close (scope …)
@@ -1807,8 +1786,9 @@ proc trySpliceCond(c: var InlinerCtx; dest: var TokenBuf; n: var Cursor): int =
   if not prepareSplice(c, valueCursor, site): return 0
 
   # Body must reduce to a single returned expression `result = X`.
+  let meta = site.meta
   var retVal = default(Cursor)
-  if not effectiveReturnExpr(site.pd.body, retVal): return 0
+  if not effectiveReturnExpr(meta.pd.body, retVal): return 0
   # An `X` that is itself a call would land inside the guard, where no splice
   # position reaches it: a forwarder to an inlinable proc (`isValid(li)` =
   # `isValid(li.file)`) then stays a call for good. Leave it to `spVarInit`,
@@ -1820,11 +1800,11 @@ proc trySpliceCond(c: var InlinerCtx; dest: var TokenBuf; n: var Cursor): int =
   # No `seedRenameFromBody` and no `emitSplice`: a body of this shape has no
   # locals to rename and nothing to emit but `X` itself.
   var rename = initTable[SymId, SymId]()
-  for s in site.pSyms:
+  for s in meta.pSyms:
     rename[s] = c.freshSym(s)
-  let bnd = bindingsFor(c, site.pSyms, site.argCursors, site.pd.body, rename)
-  for i in 0 ..< site.pSyms.len:
-    if not bnd.subst.hasKey(site.pSyms[i]): return 0
+  let bnd = bindingsFor(c, meta, site.argCursors, rename)
+  for i in 0 ..< meta.pSyms.len:
+    if not bnd.subst.hasKey(meta.pSyms[i]): return 0
 
   # --- emit the rewritten `if`, splicing X into the first elif's condition ---
   var ifOpener = nextCur
@@ -2137,22 +2117,32 @@ proc spliceHere(c: var InlinerCtx; dest: var TokenBuf; n: var Cursor;
   ## `condVal` can judge. False leaves `n` and `dest` alone.
   let callee = spliceCallee(n, pos)
   if callee == SymId(0): return false
-  var spliced = createTokenBuf(32)
+  if callee in c.inProgress or c.inProgress.len >= MaxSpliceDepth: return false
+  when not defined(inlinerTrace):
+    if not lookupInlineInfo(c, callee).inlinable: return false
+  let depth = c.inProgress.len
+  var spliced = move c.splicedScratch[depth]
+  if spliced.len > 0: spliced.shrink(0)
   let emitted =
     case pos
     of spCall: trySplice(c, spliced, n)
     of spCond: trySpliceCond(c, spliced, n)
     of spVarInit: trySpliceVarInit(c, spliced, n)
     of spAsgn: trySpliceAsgn(c, spliced, n)
-  if emitted == 0: return false
+  if emitted == 0:
+    c.splicedScratch[depth] = ensureMove(spliced)
+    return false
   c.inProgress.incl callee
-  var expanded = createTokenBuf(spliced.len)
+  var expanded = move c.expandedScratch[depth]
+  if expanded.len > 0: expanded.shrink(0)
   var inner = beginRead(spliced)
   for _ in 0 ..< emitted:
     trIntra(c, expanded, inner)
   endRead(inner)
   c.inProgress.excl callee
   prunedInto(dest, expanded)
+  c.expandedScratch[depth] = ensureMove(expanded)
+  c.splicedScratch[depth] = ensureMove(spliced)
   result = true
 
 proc trIntra(c: var InlinerCtx; dest: var TokenBuf; n: var Cursor) =
@@ -2233,12 +2223,10 @@ proc inlineModule*(buf: var TokenBuf; moduleSuffix: string; stage: InlineStage;
   ## while one copied *across* modules would not. Cross-module splicing waits
   ## for the `.c.nif`: `shoggothStage`, where `xnifDir` locates the callees'
   ## files and the bodies measured are exactly what a splice copies.
-  var flatten = initTable[SymId, InlineInfo]()
-  if stage == hexerStage:
-    flatten = analyzeModule(buf).inlineInfo
-    if flatten.len == 0: return false
   var ctx = initInlinerCtx(moduleSuffix, addr buf, stage, xnifDir)
   collectProcBodies(ctx)
+  if stage == hexerStage and ctx.ownInfo.len == 0:
+    return false
   let originalLen = buf.len
   var dest = createTokenBuf(buf.len + buf.len div 8)
   var n = beginRead(buf)
@@ -2251,7 +2239,7 @@ proc inlineModule*(buf: var TokenBuf; moduleSuffix: string; stage: InlineStage;
     n.into:
       while n.hasMore:
         if n.isTagLit and n.stmtKind == ProcS and
-           n.childCursor.isSymbolDef and flatten.hasKey(n.childCursor.symId):
+           n.childCursor.isSymbolDef and ctx.ownInfo.hasKey(n.childCursor.symId):
           trIntra(ctx, dest, n)
         else:
           dest.takeTree n

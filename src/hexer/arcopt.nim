@@ -40,6 +40,7 @@ type
     wasMovedLocs: seq[WasMovedLoc]
     kind: BasicBlockKind
     hasReturn: bool
+    hasAncestorWasMoved: bool
     label: SymId
     parent: ptr BasicBlock
     symToDel: seq[Cursor]
@@ -105,6 +106,7 @@ func nestedBlock(parent: var BasicBlock; kind = BbOther): BasicBlock =
     wasMovedLocs: @[],
     kind: kind,
     hasReturn: false,
+    hasAncestorWasMoved: parent.hasAncestorWasMoved or parent.wasMovedLocs.len > 0,
     label: NoLabel,
     parent: addr(parent),
     symToDel: @[]
@@ -163,8 +165,10 @@ proc mergeBasicBlockInfo(parent: var BasicBlock; this: BasicBlock) {.inline.} =
   elif this.symToDel.len > 0:
     for i in this.symToDel:
       # added to the parent's own uses, which still count for its parent
-      parent.symToDel.add i
-      invalidateWasMoved(parent, i)
+      if parent.hasAncestorWasMoved:
+        parent.symToDel.add i
+      if parent.wasMovedLocs.len > 0:
+        invalidateWasMoved(parent, i)
 
 proc wasMovedTarget(matches: var IntSet; branch: seq[WasMovedLoc];
                     moveTarget: Cursor): bool =
@@ -238,8 +242,10 @@ proc analyseChildren(c: var Con; b: var BasicBlock; n: var Cursor) =
 proc analyse(c: var Con; b: var BasicBlock; n: var Cursor) =
   case n.kind
   of Symbol:
-    b.invalidateWasMoved n
-    b.symToDel.add n
+    if b.wasMovedLocs.len > 0:
+      b.invalidateWasMoved n
+    if b.hasAncestorWasMoved:
+      b.symToDel.add n
     inc n
   of TagLit:
     if n.stmtKind in {ProcS, FuncS, ConverterS, MethodS, IteratorS, MacroS, TemplateS} or
@@ -439,41 +445,40 @@ proc opt(c: Con; n: var Cursor; dest: var TokenBuf; inList = false) =
   else:
     dest.takeTree n
 
-proc optimizeArc*(pass: var Pass) =
+proc optimizeArcBody(source: ptr TokenBuf; body: Cursor; dest: var TokenBuf) =
   var c = Con(
     somethingTodo: false,
     inFinally: 0,
     toDelete: initIntSet(),
     jmpTargets: initIntSet(),
-    source: addr pass.buf,
-    facts: analyseLocals(pass.n)
+    source: source,
+    facts: analyseLocals(body)
   )
-  var targetScan = pass.n
+  var targetScan = body
   collectJmpTargets(c.jmpTargets, targetScan)
   var b = BasicBlock(
     wasMovedLocs: @[],
     kind: BbOther,
     hasReturn: false,
+    hasAncestorWasMoved: false,
     label: NoLabel,
     parent: nil,
     symToDel: @[]
   )
 
-  var analysis = pass.n
+  var analysis = body
   analyse(c, b, analysis)
 
-  var n = pass.n
-  opt(c, n, pass.dest)
+  var n = body
+  if c.somethingTodo:
+    opt(c, n, dest)
+  else:
+    dest.takeTree n
 
-proc runArcoptBody(buf: var TokenBuf; moduleSuffix = ""; bits = 0) =
-  var input = createTokenBuf(buf.len)
-  swap(input, buf)
-  var pass = initPass(ensureMove(input), moduleSuffix, "arcopt", bits)
-  optimizeArc(pass)
-  pass.finishPass()
-  buf = ensureMove(pass.dest)
+proc optimizeArc*(pass: var Pass) =
+  optimizeArcBody(addr pass.buf, pass.n, pass.dest)
 
-proc runArcoptTree(dest: var TokenBuf; n: var Cursor; moduleSuffix: string; bits: int) =
+proc runArcoptTree(dest: var TokenBuf; source: ptr TokenBuf; n: var Cursor) =
   case n.kind
   of TagLit:
     let tag = n.cursorTagId
@@ -488,12 +493,7 @@ proc runArcoptTree(dest: var TokenBuf; n: var Cursor; moduleSuffix: string; bits
       if d.body.isTagLit and not hasPragma(d.pragmas, AssemblerP):
         # (an `{.assembler.}` body is machine code: nothing to optimize, and
         # its `while`/`break` are the back end's)
-        var body = createTokenBuf(64)
-        var b = d.body
-        body.addSubtree b
-        runArcoptBody(body, moduleSuffix, bits)
-        var rb = beginRead(body)
-        dest.addSubtree rb
+        optimizeArcBody(source, d.body, dest)
       else:
         dest.addSubtree d.body
       dest.addParRi()
@@ -501,7 +501,7 @@ proc runArcoptTree(dest: var TokenBuf; n: var Cursor; moduleSuffix: string; bits
       dest.addParLe(n.cursorTagId, n.info)
       n.into:
         while n.hasMore:
-          runArcoptTree(dest, n, moduleSuffix, bits)
+          runArcoptTree(dest, source, n)
       dest.addParRi()
   else:
     dest.takeTree n
@@ -510,5 +510,5 @@ proc runArcopt*(buf: var TokenBuf; moduleSuffix = ""; bits = 0) =
   ## Direct entry point for already generated NIFC buffers.
   var n = beginRead(buf)
   var dest = createTokenBuf(buf.len)
-  runArcoptTree(dest, n, moduleSuffix, bits)
+  runArcoptTree(dest, addr buf, n)
   buf = ensureMove(dest)
