@@ -4,7 +4,7 @@ import std/tables
 # `const t: Table[K, V] = expr` flows through the same path as const
 # seqs: the sub-compile runs the expression for real (allocating with
 # the system allocator), then the `ptr UncheckedArray[T]` fields of the
-# resulting Table's two seqs (`data`, `hashes`) get serialised via the
+# resulting Table's `data` and `hashes.small` seqs get serialised via the
 # ptr-to-nif rule as `(addr (aconstr (uarray T) …))`. Hexer's nifcgen
 # hoists each aconstr to an anonymous module-level static array.
 #

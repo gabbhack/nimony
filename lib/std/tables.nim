@@ -2,6 +2,12 @@
 
 import algorithm, hashes, assertions
 
+# Exercise the width transition without a multi-gigabyte allocation.
+when defined(nimTestTinyTableIndex):
+  type CompactWord = uint8
+else:
+  type CompactWord = uint32
+
 type
   Keyable* = concept of Hashable ## Types usable as table keys: `Hashable` plus `==`.
     func `==`(a, b: Self): bool
@@ -9,14 +15,24 @@ type
   # One allocation for two independent roles. At index i, head belongs to
   # bucket i, while the other fields belong to data[i] in any bucket.
   # Positions are one-based so zero ends a chain, even for a zero hash.
-  HashEntry = object
-    head: int
-    fullhash: Hash
-    prev, next: int
+  HashEntry[I] = object
+    head, prev, next, hashCode: I
+
+  HashIndex = object
+    case wide: bool
+    of false: small: seq[HashEntry[CompactWord]]
+    of true: large: seq[HashEntry[uint]]
 
   Table*[K, V] = object ## Generic hash map storing key/value pairs (linear scan when tiny, bucket chains otherwise).
     data: seq[(K, V)]
-    hashes: seq[HashEntry]
+    hashes: HashIndex
+
+func fitsCompact(size: int): bool {.inline.} =
+  # Every slot can become a row. Its one-based position must fit too.
+  uint(size) <= uint(high(CompactWord))
+
+func len(s: HashIndex): int {.inline.} =
+  if s.wide: s.large.len else: s.small.len
 
 func mustRehash(length, counter: int): bool {.inline.} =
   result = (length < counter div 2 + counter) or (length - counter < 4)
@@ -43,34 +59,36 @@ func mixHash(h: Hash): Hash {.inline.} =
   x = (x xor (x shr 16)) * 0x45d9f3b'u
   result = x xor (x shr 16)
 
-func link(s: var seq[HashEntry]; idx: int; h: Hash) {.
+func link[I](s: var seq[HashEntry[I]]; idx: int; h: Hash) {.
     requires: 0 <= idx and idx < s.len.} =
   let bucket = initialProbe(h, high(s))
   let first = s[bucket].head
   let head = s[idx].head
-  s[idx] = HashEntry(head: head, fullhash: h, next: first)
-  if first > 0 and first <= s.len: s[first-1].prev = idx+1
+  # The bucket mask only uses bits retained by the cached hash.
+  s[idx] = HashEntry[I](head: head, prev: I(0), hashCode: cast[I](h), next: first)
+  let pos = int(first)
+  if pos > 0 and pos <= s.len: s[pos-1].prev = I(idx+1)
   {.assume: 0 <= bucket and bucket < s.len.} # Only elements changed.
-  s[bucket].head = idx+1
+  s[bucket].head = I(idx+1)
 
-func unlink(s: var seq[HashEntry]; idx: int) {.
+func unlink[I](s: var seq[HashEntry[I]]; idx: int) {.
     requires: 0 <= idx and idx < s.len.} =
-  let p = s[idx].prev
-  let n = s[idx].next
+  let p = int(s[idx].prev)
+  let n = int(s[idx].next)
   if p > 0 and p <= s.len:
-    s[p-1].next = n
+    s[p-1].next = I(n)
   else:
-    let bucket = initialProbe(s[idx].fullhash, high(s))
-    s[bucket].head = n
-  if n > 0 and n <= s.len: s[n-1].prev = p
+    let bucket = initialProbe(Hash(s[idx].hashCode), high(s))
+    s[bucket].head = I(n)
+  if n > 0 and n <= s.len: s[n-1].prev = I(p)
 
-func resize(s: var seq[HashEntry]) =
+func resize[I](s: var seq[HashEntry[I]]) =
   # Called only when all dense rows are occupied.
-  var bigger = newSeq[HashEntry](s.len * 2)
+  var bigger = newSeq[HashEntry[I]](s.len * 2)
   if bigger.len <= s.len: return
   for i in 0 ..< s.len:
     {.assume: i < bigger.len.}
-    link(bigger, i, s[i].fullhash)
+    link(bigger, i, Hash(s[i].hashCode))
   s = ensureMove bigger
 
 const
@@ -87,17 +105,36 @@ func writeHash[K: Keyable, V](t: Table[K, V]; k: K): Hash {.inline.} =
   ## hashes when `data` is about to cross `HashThreshold`.
   if t.hashes.len > 0 or t.data.len >= HashThreshold: mixHash(hash(k)) else: 0
 
-func fillHashPart[K: Keyable, V](t: var Table[K, V]) =
-  # A previous allocation may have failed. Cover every row plus the next insert.
-  t.hashes = newSeq[HashEntry](nextPowerOfTwo(t.data.len + 1))
-  if t.hashes.len == 0: return
-  for i in 0 ..< t.data.len:
-    {.assume: i < t.hashes.len.}
-    link(t.hashes, i, mixHash(hash(t.data[i][0])))
+func fillHashPart[K: Keyable, V, I](data: seq[(K, V)]; s: var seq[HashEntry[I]]) =
+  if s.len == 0: return
+  for i in 0 ..< data.len:
+    {.assume: i < s.len.} # A successful allocation covers all rows.
+    link(s, i, mixHash(hash(data[i][0])))
+
+func buildIndex[K: Keyable, V](data: seq[(K, V)]): HashIndex =
+  # Cover every row plus the next insert, even after an allocation failure.
+  let size = nextPowerOfTwo(data.len + 1)
+  if fitsCompact(size):
+    result = HashIndex(wide: false, small: newSeq[HashEntry[CompactWord]](size))
+    fillHashPart(data, result.small)
+  else:
+    result = HashIndex(wide: true, large: newSeq[HashEntry[uint]](size))
+    fillHashPart(data, result.large)
 
 func rebuildHashPart[K: Keyable, V](t: var Table[K, V]) =
-  if t.data.len > HashThreshold: fillHashPart(t)
-  else: t.hashes.shrink(0)
+  if t.data.len > HashThreshold: t.hashes = buildIndex(t.data)
+  else: t.hashes = default(HashIndex)
+
+func findInChain[K: Keyable, V; I: Equatable](data: seq[(K, V)];
+    s: seq[HashEntry[I]]; k: K; kh: Hash): int {.inline, ensures: result < data.len.} =
+  if s.len > 0:
+    let code = cast[I](kh)
+    var pos = int(s[initialProbe(kh, high(s))].head)
+    while pos > 0 and pos <= data.len and pos <= s.len:
+      let i = pos - 1
+      if s[i].hashCode == code and data[i][0] == k: return i
+      pos = int(s[i].next)
+  result = -1
 
 func rawGet[K: Keyable, V](t: Table[K, V]; k: K; kh: Hash): int {.
     ensures: result < t.data.len.} =
@@ -108,13 +145,11 @@ func rawGet[K: Keyable, V](t: Table[K, V]; k: K; kh: Hash): int {.
     # of a key that is already present.
     for i in 0 ..< t.data.len:
       if t.data[i][0] == k: return i
+    result = -1
+  elif t.hashes.wide:
+    result = findInChain(t.data, t.hashes.large, k, kh)
   else:
-    var pos = t.hashes[initialProbe(kh, high(t.hashes))].head
-    while pos > 0 and pos <= t.data.len and pos <= t.hashes.len:
-      let i = pos - 1
-      if t.hashes[i].fullhash == kh and t.data[i][0] == k: return i
-      pos = t.hashes[i].next
-  result = -1
+    result = findInChain(t.data, t.hashes.small, k, kh)
 
 func contains*[K: Keyable, V](t: Table[K, V]; k: K): bool {.inline.} =
   ## True if `k` is stored in `t`.
@@ -185,18 +220,33 @@ else:
       raise KeyError
     t.data[idx][1]
 
+func growIndex[K: Keyable, V](t: var Table[K, V]) =
+  if t.hashes.wide:
+    resize t.hashes.large
+  elif fitsCompact(t.hashes.small.len * 2):
+    resize t.hashes.small
+  else:
+    # Wider masks may need bits discarded by the compact cache. Rehash
+    # once, keeping the old index intact if the allocation fails.
+    var bigger = buildIndex(t.data)
+    if bigger.len > 0: t.hashes = ensureMove bigger
+
 func rawPut[K: Keyable, V](t: var Table[K, V]; k: sink K; v: sink V; h: Hash) =
-  if t.hashes.len == 0:
-    if t.data.len >= HashThreshold: fillHashPart(t)
-  elif t.hashes.len == t.data.len:
-    resize t.hashes
+  let size = t.hashes.len
+  if size == 0:
+    if t.data.len >= HashThreshold: t.hashes = buildIndex(t.data)
+  elif size == t.data.len:
+    growIndex(t)
     # A full index must grow before we can give another pair a link.
     if t.hashes.len == t.data.len: return
   let oldLen = t.data.len
   t.data.add (k, v)
   # Either allocation may be refused. Only link a row that was appended.
-  if t.data.len > oldLen and oldLen < t.hashes.len:
-    link(t.hashes, oldLen, h)
+  if t.data.len > oldLen:
+    if t.hashes.wide:
+      if oldLen < t.hashes.large.len: link(t.hashes.large, oldLen, h)
+    elif oldLen < t.hashes.small.len:
+      link(t.hashes.small, oldLen, h)
 
 func `[]=`*[K: Keyable, V](t: var Table[K, V]; k: sink K; v: sink V) =
   ## Inserts or updates `k` with `v`.
@@ -254,18 +304,23 @@ iterator mvalues*[K, V](t: var Table[K, V]): var V =
   for i in 0 ..< t.data.len:
     yield t.data[i][1]
 
+func removeLink[I](s: var seq[HashEntry[I]]; idx, last: int) {.
+    requires: 0 <= idx and idx <= last.} =
+  if last < s.len:
+    # Unlink in sequence since the two rows can be neighbours.
+    unlink(s, idx)
+    if idx != last:
+      {.assume: 0 <= last and last < s.len.}
+      let h = Hash(s[last].hashCode)
+      unlink(s, last)
+      {.assume: idx < s.len.}
+      link(s, idx, h)
+
 func removeAt[K: Keyable, V](t: var Table[K, V]; idx: int) {.
     requires: 0 <= idx and idx < t.data.len.} =
   let last = t.data.len - 1
-  if last < t.hashes.len:
-    # Unlink in sequence since the two rows can be neighbours.
-    unlink(t.hashes, idx)
-    if idx != last:
-      {.assume: 0 <= last and last < t.hashes.len.}
-      let h = t.hashes[last].fullhash
-      unlink(t.hashes, last)
-      {.assume: idx < t.hashes.len.}
-      link(t.hashes, idx, h)
+  if t.hashes.wide: removeLink(t.hashes.large, idx, last)
+  else: removeLink(t.hashes.small, idx, last)
   {.assume: 0 <= idx and idx <= last and last == t.data.len - 1.}
   if idx != last: swap t.data[idx], t.data[last]
   t.data.shrink(last)
@@ -308,7 +363,7 @@ func initTable*[K, V](initialSize = defaultInitialSize): Table[K, V] =
   ## The dense pair sequence can reserve capacity without exposing empty
   ## entries; the hash index is built lazily once the table outgrows the
   ## linear-scan threshold.
-  Table[K, V](data: newSeqOfCap[(K, V)](initialSize), hashes: @[])
+  Table[K, V](data: newSeqOfCap[(K, V)](initialSize))
 
 func toTable*[K: Keyable, V](pairs: openArray[(K, V)]): Table[K, V] =
   ## Creates a table containing `pairs`.
@@ -319,7 +374,7 @@ func toTable*[K: Keyable, V](pairs: openArray[(K, V)]): Table[K, V] =
 func clear*[K, V](t: var Table[K, V]) =
   ## Remove all entries from `t`.
   t.data.shrink(0)
-  t.hashes = @[]
+  t.hashes = default(HashIndex)
 
 func `$`*[K: Stringable, V: Stringable](t: Table[K, V]): string =
   if t.data.len == 0:

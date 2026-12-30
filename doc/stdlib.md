@@ -381,6 +381,12 @@ hash index with a chain of pair positions per bucket. `del` keeps the
 index even if the table becomes small again. Lookup takes constant time
 on average and linear time in the worst case when keys collide.
 
+Each index slot uses four 32-bit words for the bucket head, two links
+and the low bits of the mixed hash. A lookup checks the key itself on
+a hash match. If the next capacity would overflow a one-based link,
+the table switches to machine words and recomputes hashes from the keys.
+Other index expansions reuse the cached hashes.
+
 Pairs iterate in insertion order until `del`, `pop` or `take` moves the
 last pair into the gap. After lookup, repairing the chain links takes
 constant time and uses the stored hash of the moved pair. `OrderedTable`

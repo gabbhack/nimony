@@ -254,16 +254,18 @@ not by the length that was asked for.
 The asymmetry with `new` is condition 1 again: `seq` and `string` have a valid
 empty-ish representation, a not-nil `ref` does not.
 
-**A Table refuses the insert.** A `Table` grows two seqs, `data` for the
-pairs and `hashes` for the optional index. When the index exists, every
-pair needs a link in its bucket chain at the same position in `hashes`.
+**A Table can refuse an insert.** A `Table` grows a sequence of pairs
+and an optional index. In the index, each pair needs a chain link at
+the same position as its row in `data`.
 
-- If `resize` cannot grow a full index, `rawPut` returns before adding
-  the pair. If `data.add` fails, its length stays unchanged and `rawPut`
-  skips linking the new position.
-- If `fillHashPart` cannot allocate the index, `rawGet` scans `data`
-  linearly. Inserts can still succeed, so the next attempt to build
-  the index must cover all existing pairs plus the pending insert.
+- If `growIndex` cannot grow a full index, `rawPut` returns before adding
+  the pair. This also applies when widening the links. The old index
+  stays in place until its replacement is complete.
+- If `data.add` fails, its length stays unchanged and `rawPut` skips
+  linking the new position.
+- If `buildIndex` fails when there is no usable index, `rawGet` scans
+  `data` linearly. Inserts can still succeed, so the next attempt to
+  build the index must cover all existing pairs plus the pending insert.
 
 Callers must notice the refusal. `[]=` leaves the table unchanged. `mgetOrPut`
 checks whether `data` actually grew and terminates with an out-of-memory
