@@ -24,6 +24,14 @@ block:
     p = p * i
   assert p == 30
 
+block:
+  var s = initHashSet[int](4)
+  assert s.len == 0
+  for i in 0 ..< 9: s.incl i
+  assert s.len == 9
+  for i in 0 ..< 9: assert not s.missingOrExcl(i)
+  assert s.len == 0
+
 type SetKey = ref object
   id: int
 

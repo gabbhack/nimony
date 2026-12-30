@@ -409,9 +409,11 @@ preserves order by shifting later pairs and rebuilding the index.
 [Source](../lib/std/sets.nim) ·
 [Examples](../examples/sets_basics.nim)
 
-Hash-based sets for any hashable type. Built on top of `Table[T, bool]`,
-so element types must satisfy `Keyable` under the same rules as table keys.
+`HashSet` and `OrderedSet` use tables with an empty value type. The key
+records membership and must satisfy `Keyable`.
 
+- `initHashSet[T](initialSize)` reserves space for the given number of
+  keys. The default is 32. The index is built lazily, as for `Table`.
 - `excl` releases the set's copy of the key and may change iteration order.
   Removing the last reference can run a destructor immediately.
   The set retains its capacity for reuse. `len` takes constant time and
