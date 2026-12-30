@@ -403,6 +403,10 @@ hashes to pair positions.
 Hash-based sets for any hashable type. Built on top of `Table[T, bool]`,
 so element types must satisfy `Keyable` under the same rules as table keys.
 
+- `excl` releases the set's copy of the key and may change iteration order.
+  Removing the last reference can run a destructor immediately.
+  The set retains its capacity for reuse. `len` takes constant time and
+  iteration visits only the current elements.
 - `containsOrIncl` is the deduplication primitive — returns whether
   the element was already present, and adds it if not.
 

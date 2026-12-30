@@ -24,6 +24,32 @@ block:
     p = p * i
   assert p == 30
 
+type SetKey = ref object
+  id: int
+
+func hash(key: SetKey): Hash = Hash(key.id)
+
+proc checkExclusion(n: int) =
+  var s = initHashSet[SetKey]()
+  let key = SetKey(id: 0)
+  for i in 1 .. n: s.incl SetKey(id: i)
+  s.excl key
+  assertRc(key, 0, "excluding a missing key")
+  s.incl key
+  assertRc(key, 1, "included key")
+  s.excl key
+  assertRc(key, 0, "excluded key")
+  assert s.len == n and key notin s
+  s.incl key
+  s.incl SetKey(id: n+1) # The last key will move into the gap.
+  assert not s.missingOrExcl(key)
+  assert s.missingOrExcl(key)
+  assert s.len == n+1
+  assertRc(key, 0, "missingOrExcl")
+
+checkExclusion(0)
+checkExclusion(12)
+
 block: # OrderedSet
   var s = toOrderedSet(["c", "a", "b", "a"])
   assert s.len == 3
