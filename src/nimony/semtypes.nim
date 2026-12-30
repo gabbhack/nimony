@@ -589,12 +589,15 @@ proc semInvokeImpl(c: var SemContext; dest: var TokenBuf; n: var Cursor;
   # The `(at …)` head emitted above is still open (sealed only at the end of
   # this proc), so `childCursor`'s jump is not valid yet; address the first
   # child by raw position instead.
-  let headPos = typeStart + tokenWidth(readonlyCursorAt(dest, typeStart))
-  let invokeHead =
+  var typeHead = readonlyCursorAt(dest, typeStart)
+  let headPos = typeStart + tokenWidth(typeHead)
+  endRead typeHead
+  var invokeHead =
     if headPos < dest.len: readonlyCursorAt(dest, headPos)
     else: default(Cursor)
   if invokeHead.isSymbol:
     headId = invokeHead.symId
+    endRead invokeHead
     # `Holder = object (m: Mask[int])` before `Mask[T]` in the same type
     # section: the instance is built from the generic's declaration, which
     # must be checked first; its raw form lacks what the check synthesizes
@@ -610,6 +613,7 @@ proc semInvokeImpl(c: var SemContext; dest: var TokenBuf; n: var Cursor;
   else:
     # symbol may have inlined into a magic
     let kind = invokeHead.typeKind
+    endRead invokeHead
     if kind in InvocableTypeMagics:
       # magics that can be invoked
       dest.shrink typeStart
