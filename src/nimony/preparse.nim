@@ -14,13 +14,62 @@
 ## extra one costs a parse nobody reads. So `(when …)` import conditions are
 ## ignored and `include` files are left to the walk.
 
-import std / [os, sets, syncio, assertions, strutils]
+when defined(nimony):
+  {.feature: "lenientnils".}
+
+import std / [os, sets, tables, syncio, assertions, strutils]
 from std / osproc import Process, startProcess, waitForExit, close, poParentStreams
 from std / cpuinfo import countProcessors
 import semos, nifconfig, nimony_model
 import ".." / lib / vfs
 
 include ".." / lib / nifprelude
+include ".." / lib / compat2
+
+type
+  CachedDeps* = ref object
+    mtime*: int64
+    buf*: TokenBuf
+
+  ResolvedEntry* = object
+    path*: string
+    exists*: bool
+
+  DepsCache* = ref object
+    depsFiles*: Table[string, CachedDeps]
+      ## `.p.deps.nif` / `.s.deps.nif` path -> (vfsMtime, parsed TokenBuf)
+    resolvedImports*: Table[(string, string), ResolvedEntry]
+      ## (originDir, toResolve) -> resolved path & existence
+    freshParsed*: HashSet[string]
+      ## `.p.nif` paths already verified fresh (or freshly parsed) by `preparse`
+
+proc newDepsCache*(): DepsCache =
+  DepsCache(
+    depsFiles: initTable[string, CachedDeps](),
+    resolvedImports: initTable[(string, string), ResolvedEntry](),
+    freshParsed: initHashSet[string]()
+  )
+
+proc loadDepsCached*(cache: DepsCache; depsFile: string): Cursor =
+  let mtime = try: vfsMtime(depsFile) except: -1'i64
+  if mtime >= 0 and cache.depsFiles.hasKey(depsFile):
+    let entry = cache.depsFiles.getOrQuit(depsFile)
+    if entry.mtime == mtime:
+      return beginRead(entry.buf)
+  let entry = CachedDeps(mtime: mtime, buf: loadDepsFile(depsFile))
+  cache.depsFiles[depsFile] = entry
+  result = beginRead(entry.buf)
+
+proc resolveImportCached*(cache: DepsCache; paths: openArray[string];
+                          origin, toResolve: string): ResolvedEntry =
+  let key = (splitFile(origin).dir, toResolve)
+  if cache.resolvedImports.hasKey(key):
+    return cache.resolvedImports.getOrDefault(key)
+  let p = resolveImport(paths, origin, toResolve)
+  let ex = semos.fileExists(p)
+  result = ResolvedEntry(path: p, exists: ex)
+  if ex:
+    cache.resolvedImports[key] = result
 
 type
   Parse = object
@@ -36,17 +85,16 @@ proc toParse(config: NifConfig; nimFile: string; std: bool): Parse =
 
 func depsOf(p: Parse): string = p.output.changeFileExt(".deps.nif")
 
-proc isFresh(p: Parse; parser: string): bool =
+proc isFresh(p: Parse; parserMtime: int64): bool =
   ## `deps.execNifler`'s rule for skipping the parser.
-  if not (vfsExists(p.output) and vfsExists(p.depsOf)): return false
+  if not (vfsExists(p.output) and vfsExists(p.depsOf) and vfsExists(p.nimFile)): return false
   var srcTime = vfsMtime(p.nimFile)
-  if p.shared: srcTime = max(srcTime, vfsMtime(parser))
+  if p.shared: srcTime = max(srcTime, parserMtime)
   result = vfsMtime(p.output) > srcTime and vfsMtime(p.depsOf) > srcTime
 
 proc queueImports(config: NifConfig; p: Parse; seen: var HashSet[string];
-                  queue: var seq[Parse]) =
-  var buf = loadDepsFile(p.depsOf)
-  var n = beginRead(buf)
+                  queue: var seq[Parse]; cache: DepsCache) =
+  var n = loadDepsCached(cache, p.depsOf)
   if not (n.isTagLit and n.stmtKind == StmtsS): return
   n.into:
     while n.hasMore:
@@ -67,12 +115,12 @@ proc queueImports(config: NifConfig; p: Parse; seen: var HashSet[string];
           while x.hasMore: skip x
       for f in files:
         if f.plugin.len > 0: continue
-        let path = resolveImport(config.paths, p.nimFile, f.path)
-        if not path.endsWith(".nif") and not seen.containsOrIncl(path) and
-            vfsExists(path):
-          queue.add toParse(config, path, inStdcache(config, path))
+        let r = resolveImportCached(cache, config.paths, p.nimFile, f.path)
+        if not r.path.endsWith(".nif") and r.exists and not seen.containsOrIncl(r.path):
+          queue.add toParse(config, r.path, inStdcache(config, r.path))
 
-proc preparse*(config: NifConfig; parser, root: string; withSystem: bool) =
+proc preparse*(config: NifConfig; parser, root: string; withSystem: bool;
+               cache: DepsCache) =
   ## `root` is the main module, which is never a stdlib one.
   if root.endsWith(".nif"):
     # `nimony s` starts from an already parsed `.p.nif` (for example a macro
@@ -81,6 +129,7 @@ proc preparse*(config: NifConfig; parser, root: string; withSystem: bool) =
     return
   let jobs = if config.parallelBuild > 0: config.parallelBuild
              else: countProcessors()
+  let parserMtime = try: vfsMtime(parser) except: -1'i64
   var seen = initHashSet[string]()
   var queue = @[toParse(config, root, false)]
   seen.incl root
@@ -95,8 +144,9 @@ proc preparse*(config: NifConfig; parser, root: string; withSystem: bool) =
     while next < queue.len and running.len < jobs:
       let p = queue[next]
       inc next
-      if isFresh(p, parser):
-        queueImports config, p, seen, queue
+      if isFresh(p, parserMtime):
+        cache.freshParsed.incl p.output
+        queueImports config, p, seen, queue, cache
         continue
       # By rename, as `semos.runParser`: builds sharing the stdlib cache
       # parse its files without a lock.
@@ -125,7 +175,9 @@ proc preparse*(config: NifConfig; parser, root: string; withSystem: bool) =
     if code == 0:
       publishShared tmp, p.output
       publishShared tmp.changeFileExt(".deps.nif"), p.depsOf
-      queueImports config, p, seen, queue
+      cache.depsFiles.del p.depsOf
+      cache.freshParsed.incl p.output
+      queueImports config, p, seen, queue, cache
     else:
       vfsRemove tmp
       vfsRemove tmp.changeFileExt(".deps.nif")
