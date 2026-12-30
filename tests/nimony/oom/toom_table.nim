@@ -1,11 +1,7 @@
 # OOM during a Table expansion through `[]=`.
 #
-# A Table grows two seqs: `data` (the pairs) and `hashes` (the open-addressing
-# index). Under `-d:nimMaxHeap=1 -d:nimHardenOutOfMem` (see `nimony.args`) the
-# index runs out of room to grow partway through filling a big table, which is
-# the interesting case: the probe loops assume a free slot exists, so `data`
-# must not be allowed to run ahead of an index that can no longer be resized.
-# It used to be, and a lookup for an absent key then spun forever.
+# Under `-d:nimMaxHeap=1 -d:nimHardenOutOfMem` (see `nimony.args`), a full
+# index can run out of room to grow. Every pair still needs a chain link.
 #
 # What this asserts is not WHERE the table stops -- that depends on the
 # allocator -- but that whatever it ends up holding is consistent.
@@ -42,6 +38,12 @@ proc main() =
   t[0] = 99
   echo "update works: ", t.getOrDefault(0, -1) == 99
   echo "len unchanged by update: ", walked == t.len
+
+  # Removing a row makes room for another pair without growing either seq.
+  t.del(0)
+  t[199_999] = 42
+  echo "reuse after refusal: ", t.len == walked and not t.hasKey(0) and
+    t.getOrDefault(199_999, -1) == 42
 
   echo "still running"
 

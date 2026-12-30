@@ -124,6 +124,20 @@ block:
   assert t.getOrQuit(ProbeKey(value: 0)) == 0
   assert hashCalls > 5
 
+  # Growth reuses stored hashes. Removing a pair only hashes the query,
+  # even when the last pair moves and pop has to return the old value.
+  hashCalls = 0
+  for i in 5 ..< 17:
+    t[ProbeKey(value: i)] = i
+  assert hashCalls == 12
+  t.del(ProbeKey(value: 0))
+  assert hashCalls == 13
+  var value = -1
+  assert t.pop(ProbeKey(value: 1), value) and value == 1
+  assert hashCalls == 14
+  assert t.getOrQuit(ProbeKey(value: 16)) == 16
+  assert t.getOrQuit(ProbeKey(value: 15)) == 15
+
 block:
   # Tables with at most four entries keep their pairs in insertion order and do
   # not build the hash index. Deleting moves the last pair into the gap, like
@@ -249,7 +263,7 @@ block:
   assert c.getOrQuit("a") == 3
   assert c.getOrQuit("b") == 2
 
-  # Equality also works once the open-addressed index is in use.
+  # Equality also works once the hash index is in use.
   var largeA = initTable[int, string]()
   var largeB = initTable[int, string]()
   for i in countdown(19, 0):
@@ -267,8 +281,7 @@ block:
   assert d.getOrQuit("x") == 1
 
 block:
-  # Deletion above the linear-scan threshold must rebuild the index and keep
-  # later lookups and reinsertions consistent.
+  # Deletion must keep the index consistent for lookups and reinsertions.
   var t = initTable[int, int]()
   for i in 0 ..< 200:
     t[i] = i * 3
@@ -292,7 +305,7 @@ block:
       assert t.getOrQuit(i) == i * 3
 
 block:
-  # A zero hash is normalized to a non-zero slot marker.
+  # Zero is a valid hash.
   var t = initTable[uint, int]()
   t[0'u] = 42
   assert t.hasKey(0'u)
@@ -400,9 +413,26 @@ func hash(k: ClumpKey): Hash = Hash(k.value mod 7)
 func `==`(a, b: ClumpKey): bool = a.value == b.value
 
 block:
-  # Swap-remove with long, overlapping, wrapping probe runs: seven home
-  # slots for hundreds of keys. Every deletion shifts entries back into the
-  # gap; the table must agree with a reference after each step.
+  # All eight rows share bucket zero. Move its head over its neighbour,
+  # then remove row zero, whose metadata also holds the bucket head.
+  var t = initTable[ClumpKey, int]()
+  for i in 0 ..< 8: t[ClumpKey(value: i*7)] = i
+  t.del(ClumpKey(value: 6*7))
+  t.del(ClumpKey(value: 0))
+  var seen: seq[int] = @[]
+  for k, v in t.pairs:
+    assert t.getOrQuit(k) == v
+    seen.add v
+  assert seen == @[7, 1, 2, 3, 4, 5]
+  for i in 1 .. 5: t.del(ClumpKey(value: i*7))
+  t.del(ClumpKey(value: 7*7))
+  assert t.len == 0
+  for i in 0 ..< 8: t[ClumpKey(value: i*7)] = i
+  for i in 0 ..< 8: assert t.getOrQuit(ClumpKey(value: i*7)) == i
+
+block:
+  # Hundreds of keys share seven hashes. Check both deletion strategies
+  # against a reference after every step.
   var t = initTable[ClumpKey, int]()
   var o = initOrderedTable[ClumpKey, int]()
   var present = newSeq[bool](300)

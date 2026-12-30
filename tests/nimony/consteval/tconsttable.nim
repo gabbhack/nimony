@@ -44,7 +44,7 @@ func makeBig(): Table[string, int] =
   for i in 0 ..< 6:
     result[$i] = i
 
-# More than four entries also serialises the open-addressed `hashes` index.
+# More than four entries also serialises the `hashes` index.
 const big: Table[string, int] = makeBig()
 assert big.len == 6
 assert big.getOrDefault("3", -1) == 3

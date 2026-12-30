@@ -376,13 +376,16 @@ it, so `hash` is found in `std/hashes` even where it is not imported.
 Import `std/hashes` when you write a `hash` for your own key type, or
 need `Hash`, `!&` and `!$` by name.
 
-`Table` uses a hybrid strategy: **linear scan for ≤ 4 entries**, and a
-hash table with open addressing for larger sizes. Small tables skip
-hashing, unless they were larger once: `del` keeps the index. The dense
-pair sequence keeps iteration in insertion order until a `del`, `pop` or
-`take`, which moves the last pair
-into the gap (`OrderedTable` keeps the order); the optional index maps
-hashes to pair positions.
+`Table` scans up to four pairs linearly. The fifth insertion builds a
+hash index with a chain of pair positions per bucket. `del` keeps the
+index even if the table becomes small again. Lookup takes constant time
+on average and linear time in the worst case when keys collide.
+
+Pairs iterate in insertion order until `del`, `pop` or `take` moves the
+last pair into the gap. After lookup, repairing the chain links takes
+constant time and uses the stored hash of the moved pair. `OrderedTable`
+preserves order by shifting later pairs and rebuilding the index.
+
 `Table` equality compares contents regardless of insertion order;
 `OrderedTable` also makes order part of equality and supports sorting, and
 `CountTable` maps keys to counts.

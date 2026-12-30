@@ -6,24 +6,36 @@ type
   Keyable* = concept of Hashable ## Types usable as table keys: `Hashable` plus `==`.
     func `==`(a, b: Self): bool
 
+  # One allocation for two independent roles. At index i, head belongs to
+  # bucket i, while the other fields belong to data[i] in any bucket.
+  # Positions are one-based so zero ends a chain, even for a zero hash.
   HashEntry = object
+    head: int
     fullhash: Hash
-    position: int # index into `data`; 1 based so that 0 means "unfilled"
-  Table*[K, V] = object ## Generic hash map storing key/value pairs (linear scan when tiny, open addressing otherwise).
+    prev, next: int
+
+  Table*[K, V] = object ## Generic hash map storing key/value pairs (linear scan when tiny, bucket chains otherwise).
     data: seq[(K, V)]
     hashes: seq[HashEntry]
 
 func mustRehash(length, counter: int): bool {.inline.} =
   result = (length < counter div 2 + counter) or (length - counter < 4)
 
-func isIndexed(a: HashEntry): bool {.inline.} = a.position > 0
+func nextPowerOfTwo(x: int): int {.inline, ensures: result > 0.} =
+  result = 1
+  while result < x:
+    result = result shl 1
+  # `x` is a container size, so the power of two above it fits `int`
+  {.assume: result > 0.}
 
-func probeStart(h: Hash): Hash {.inline.} =
-  ## Where `h`'s linear probe sequence starts. The integer `hash`es are the
-  ## identity, so dense keys (pool ids, positions) would otherwise occupy one
-  ## run of adjacent slots, and every probe that lands in the run -- a miss, or
-  ## a key displaced by an earlier one -- walks to its end. Scrambling the start
-  ## spreads them; `fullhash` stays the plain hash.
+func initialProbe(hc: Hash; mask: int): int {.inline,
+    requires: mask >= 0, ensures: 0 <= result and result <= mask.} =
+  ## Home slot for `hc`; `mask` is one less than a power-of-two table size.
+  result = int(hc and uint(mask))
+  {.assume: 0 <= result and result <= mask.}
+
+func mixHash(h: Hash): Hash {.inline.} =
+  # Integer hashes are the identity. Spread high bits into the bucket mask.
   var x = h
   when sizeof(Hash) == 8:
     x = x xor (x shr 32)
@@ -31,23 +43,35 @@ func probeStart(h: Hash): Hash {.inline.} =
   x = (x xor (x shr 16)) * 0x45d9f3b'u
   result = x xor (x shr 16)
 
-func emptySlot(s: seq[HashEntry]; h: Hash): int {.requires: s.len > 0,
-    ensures: 0 <= result and result < s.len, inline.} =
-  ## The first unfilled slot on `h`'s linear probe sequence.
-  var i = probeStart(h)
-  while isIndexed(s[i and high(s).uint]): inc i
-  result = int(i and high(s).uint)
+func link(s: var seq[HashEntry]; idx: int; h: Hash) {.
+    requires: 0 <= idx and idx < s.len.} =
+  let bucket = initialProbe(h, high(s))
+  let first = s[bucket].head
+  let head = s[idx].head
+  s[idx] = HashEntry(head: head, fullhash: h, next: first)
+  if first > 0 and first <= s.len: s[first-1].prev = idx+1
+  {.assume: 0 <= bucket and bucket < s.len.} # Only elements changed.
+  s[bucket].head = idx+1
 
-func resize(t: var seq[HashEntry]) =
-  # does not have to be generic.
-  let newLen = if t.len == 0: 4 else: t.len * 2
-  var s = newSeq[HashEntry](newLen)
-  # the allocation failed: keep probing the old index, full as it is
-  if s.len == 0: return
-  for i in 0 ..< t.len:
-    if isIndexed(t[i]):
-      s[emptySlot(s, t[i].fullhash)] = t[i]
-  t = ensureMove s
+func unlink(s: var seq[HashEntry]; idx: int) {.
+    requires: 0 <= idx and idx < s.len.} =
+  let p = s[idx].prev
+  let n = s[idx].next
+  if p > 0 and p <= s.len:
+    s[p-1].next = n
+  else:
+    let bucket = initialProbe(s[idx].fullhash, high(s))
+    s[bucket].head = n
+  if n > 0 and n <= s.len: s[n-1].prev = p
+
+func resize(s: var seq[HashEntry]) =
+  # Called only when all dense rows are occupied.
+  var bigger = newSeq[HashEntry](s.len * 2)
+  if bigger.len <= s.len: return
+  for i in 0 ..< s.len:
+    {.assume: i < bigger.len.}
+    link(bigger, i, s[i].fullhash)
+  s = ensureMove bigger
 
 const
   HashThreshold = 4
@@ -56,46 +80,24 @@ const
 
 func readHash[K: Keyable, V](t: Table[K, V]; k: K): Hash {.inline.} =
   ## The hash a lookup needs. Tiny tables are scanned linearly.
-  if t.hashes.len > 0: hash(k) else: 0
+  if t.hashes.len > 0: mixHash(hash(k)) else: 0
 
 func writeHash[K: Keyable, V](t: Table[K, V]; k: K): Hash {.inline.} =
   ## The hash an insert needs. An insert can build the index, so this also
   ## hashes when `data` is about to cross `HashThreshold`.
-  if t.hashes.len > 0 or t.data.len >= HashThreshold: hash(k) else: 0
-
-func rebuildHashPart[K: Keyable, V](t: var Table[K, V]) =
-  ## Rebuilds the index after `data` was reordered. Drops the index when the
-  ## dense part is small enough to scan.
-  if t.data.len > HashThreshold:
-    var size = HashThreshold * 2
-    while size < t.data.len * 2:
-      size = size * 2
-    # doubled from a positive start and only until it outgrows `data`
-    {.assume: size > 0.}
-    t.hashes = newSeq[HashEntry](size)
-    if t.hashes.len == 0: return
-    for i in 0 ..< t.data.len:
-      let fullhash = hash(t.data[i][0])
-      t.hashes[emptySlot(t.hashes, fullhash)] = HashEntry(fullhash: fullhash, position: i+1)
-  else:
-    t.hashes.shrink(0)
+  if t.hashes.len > 0 or t.data.len >= HashThreshold: mixHash(hash(k)) else: 0
 
 func fillHashPart[K: Keyable, V](t: var Table[K, V]) =
-  ## Builds a COMPLETE index for `data`, or leaves `hashes` empty.
-  ##
-  ## Sized for what `data` already holds rather than a fixed minimum: this runs
-  ## again after an earlier attempt could not allocate, by which time `data` may
-  ## be far past `HashThreshold`, and an index too small for it would leave
-  ## `emptySlot` with no free slot to find.
-  var cap = HashThreshold*2
-  while mustRehash(cap, t.data.len): cap = cap * 2
-  # doubled from a positive start and only until it outgrows `data`
-  {.assume: cap > 0.}
-  t.hashes = newSeq[HashEntry](cap)
+  # A previous allocation may have failed. Cover every row plus the next insert.
+  t.hashes = newSeq[HashEntry](nextPowerOfTwo(t.data.len + 1))
   if t.hashes.len == 0: return
   for i in 0 ..< t.data.len:
-    let fullhash = hash(t.data[i][0])
-    t.hashes[emptySlot(t.hashes, fullhash)] = HashEntry(fullhash: fullhash, position: i+1)
+    {.assume: i < t.hashes.len.}
+    link(t.hashes, i, mixHash(hash(t.data[i][0])))
+
+func rebuildHashPart[K: Keyable, V](t: var Table[K, V]) =
+  if t.data.len > HashThreshold: fillHashPart(t)
+  else: t.hashes.shrink(0)
 
 func rawGet[K: Keyable, V](t: Table[K, V]; k: K; kh: Hash): int {.
     ensures: result < t.data.len.} =
@@ -107,15 +109,11 @@ func rawGet[K: Keyable, V](t: Table[K, V]; k: K; kh: Hash): int {.
     for i in 0 ..< t.data.len:
       if t.data[i][0] == k: return i
   else:
-    var h = probeStart(kh)
-    while isIndexed(t.hashes[h and high(t.hashes).uint]):
-      let d = t.hashes[h and high(t.hashes).uint]
-      # `position` points into `data` for every filled entry; an entry that
-      # does not is no match rather than a read past its end
-      if d.fullhash == kh and d.position >= 1 and d.position <= t.data.len and
-          t.data[d.position-1][0] == k:
-        return d.position-1
-      inc h
+    var pos = t.hashes[initialProbe(kh, high(t.hashes))].head
+    while pos > 0 and pos <= t.data.len and pos <= t.hashes.len:
+      let i = pos - 1
+      if t.hashes[i].fullhash == kh and t.data[i][0] == k: return i
+      pos = t.hashes[i].next
   result = -1
 
 func contains*[K: Keyable, V](t: Table[K, V]; k: K): bool {.inline.} =
@@ -189,31 +187,16 @@ else:
 
 func rawPut[K: Keyable, V](t: var Table[K, V]; k: sink K; v: sink V; h: Hash) =
   if t.hashes.len == 0:
-    # `fillHashPart` is the only thing that builds an index from `data`;
-    # `resize` merely grows an existing one, so using it here would leave an
-    # index that is non-empty and yet missing every key already stored, and
-    # `rawGet` would trust it.
-    if t.data.len >= HashThreshold:
-      fillHashPart t
-  elif mustRehash(t.hashes.len, t.data.len):
+    if t.data.len >= HashThreshold: fillHashPart(t)
+  elif t.hashes.len == t.data.len:
     resize t.hashes
-    if mustRehash(t.hashes.len, t.data.len):
-      # The index could not grow. Storing the pair anyway would eventually fill
-      # every slot, and both probe loops in this module assume a free slot
-      # exists -- a lookup for an absent key would then never terminate. Refuse
-      # the insert instead: it is an allocation failure like any other, and the
-      # table stays consistent and usable.
-      return
+    # A full index must grow before we can give another pair a link.
+    if t.hashes.len == t.data.len: return
   let oldLen = t.data.len
   t.data.add (k, v)
-  # Two ways this can have no new entry to index: an index that could not be
-  # allocated (`hashes` empty), or an `add` that could not allocate -- which
-  # leaves `data` untouched, so `data.len` is the test. Indexing anyway would
-  # write a slot whose `position` names an old pair: `rawGet` compares keys and
-  # so never matches it, but it stays filled forever, and enough of them make
-  # `emptySlot` spin on a probe sequence with no free slot left.
-  if t.data.len > oldLen and t.hashes.len > 0:
-    t.hashes[emptySlot(t.hashes, h)] = HashEntry(fullhash: h, position: t.data.len)
+  # Either allocation may be refused. Only link a row that was appended.
+  if t.data.len > oldLen and oldLen < t.hashes.len:
+    link(t.hashes, oldLen, h)
 
 func `[]=`*[K: Keyable, V](t: var Table[K, V]; k: sink K; v: sink V) =
   ## Inserts or updates `k` with `v`.
@@ -271,69 +254,36 @@ iterator mvalues*[K, V](t: var Table[K, V]): var V =
   for i in 0 ..< t.data.len:
     yield t.data[i][1]
 
-func slotOf(s: seq[HashEntry]; h: Hash; position: int): int {.
-    ensures: result < s.len.} =
-  ## The index slot that holds `position`, found along `h`'s probe sequence,
-  ## or -1 when no slot does.
-  result = -1
-  if s.len == 0: return
-  var i = probeStart(h)
-  while isIndexed(s[i and high(s).uint]):
-    if s[i and high(s).uint].position == position:
-      return int(i and high(s).uint)
-    inc i
-
-func removeSlot(s: var seq[HashEntry]; slot: int) {.
-    requires: 0 <= slot and slot < s.len.} =
-  ## Backward-shift deletion: empties `slot` and moves later entries of the
-  ## probe run back into the gap, so no tombstone is needed. An entry may
-  ## move to the gap only if its home slot is not cyclically within
-  ## (gap, entry], or a lookup starting at its home would stop at the gap.
-  let mask = s.len - 1
-  var gap = slot
-  var j = slot
-  while true:
-    j = (j + 1) and mask
-    {.assume: 0 <= j and j < s.len.}
-    if not isIndexed(s[j]): break
-    let home = int(probeStart(s[j].fullhash) and uint(mask))
-    let reachable = if gap <= j: gap < home and home <= j
-                    else: gap < home or home <= j
-    if not reachable:
-      {.assume: 0 <= gap and gap < s.len.}
-      s[gap] = s[j]
-      gap = j
-  {.assume: 0 <= gap and gap < s.len.}
-  s[gap] = HashEntry()
+func removeAt[K: Keyable, V](t: var Table[K, V]; idx: int) {.
+    requires: 0 <= idx and idx < t.data.len.} =
+  let last = t.data.len - 1
+  if last < t.hashes.len:
+    # Unlink in sequence since the two rows can be neighbours.
+    unlink(t.hashes, idx)
+    if idx != last:
+      {.assume: 0 <= last and last < t.hashes.len.}
+      let h = t.hashes[last].fullhash
+      unlink(t.hashes, last)
+      {.assume: idx < t.hashes.len.}
+      link(t.hashes, idx, h)
+  {.assume: 0 <= idx and idx <= last and last == t.data.len - 1.}
+  if idx != last: swap t.data[idx], t.data[last]
+  t.data.shrink(last)
 
 func del*[K: Keyable, V](t: var Table[K, V]; k: K) =
-  ## Removes `k` from `t`; does nothing when it is absent. Like `seq.del` this
-  ## is O(1) and does not preserve the order: the last pair takes the place of
-  ## the removed one. `OrderedTable.del` keeps the order.
-  let hc = readHash(t, k)
-  let idx = rawGet(t, k, hc)
-  if idx < 0: return
-  let last = t.data.len - 1
-  if t.hashes.len > 0:
-    let lastHash = hash(t.data[last][0])
-    let s = slotOf(t.hashes, hc, idx+1)
-    if s >= 0: removeSlot(t.hashes, s)
-    let m = slotOf(t.hashes, lastHash, last+1)
-    if m >= 0: t.hashes[m].position = idx+1
-  {.assume: 0 <= idx and idx <= last and last == t.data.len - 1.}
-  swap t.data[idx], t.data[last]
-  t.data.shrink(last)
+  ## Removes `k` if present. After lookup, index repair takes constant time.
+  ## The last pair fills the gap. `OrderedTable.del` keeps the order.
+  let idx = rawGet(t, k, readHash(t, k))
+  if idx >= 0: removeAt(t, idx)
 
 func pop*[K: Keyable, V: HasDefault](t: var Table[K, V]; key: K; val: var V): bool =
   ## Removes `key` and stores its value in `val`.
-  let hc = readHash(t, key)
-  let index = rawGet(t, key, hc)
-  if index < 0:
-    result = false
-  else:
-    val = move(t.data[index][1])
-    del(t, key)
-    result = true
+  let idx = rawGet(t, key, readHash(t, key))
+  result = idx >= 0
+  if idx >= 0:
+    val = move(t.data[idx][1])
+    {.assume: idx < t.data.len.} # Moving the value leaves the row in place.
+    removeAt(t, idx)
 
 func take*[K: Keyable, V: HasDefault](t: var Table[K, V]; key: K; val: var V): bool {.inline.} =
   pop(t, key, val)
@@ -398,24 +348,11 @@ func `==`*[K: Keyable, V: Equatable](s, t: Table[K, V]): bool =
 
 # --------------------------- OrderedTable --------------------------------
 
-func nextPowerOfTwo(x: int): int {.inline, ensures: result > 0.} =
-  result = 1
-  while result < x:
-    result = result shl 1
-  # `x` is a container size, so the power of two above it fits `int`
-  {.assume: result > 0.}
-
 func slotsNeeded(count: int): int {.inline, ensures: result > 0.} =
   ## Capacity for `count` entries, keeping at least four free slots. This is
   ## the same sizing rule as `mustRehash`.
   let wanted = if count < 0: 4 else: count div 2 + count + 4
   nextPowerOfTwo(wanted)
-
-func initialProbe(hc: Hash; mask: int): int {.inline,
-    requires: mask >= 0, ensures: 0 <= result and result <= mask.} =
-  ## Home slot for `hc`; `mask` is one less than a power-of-two table size.
-  result = int(hc and uint(mask))
-  {.assume: 0 <= result and result <= mask.}
 
 func nextProbe(h, mask: int): int {.inline, requires: mask >= 0,
     ensures: 0 <= result and result <= mask.} =

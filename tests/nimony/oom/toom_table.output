@@ -6,4 +6,5 @@ none wrong: true
 refused key absent: true
 update works: true
 len unchanged by update: true
+reuse after refusal: true
 still running
