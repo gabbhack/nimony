@@ -2,19 +2,529 @@
 
 import algorithm, hashes, assertions
 
+# `Table` uses a Swiss-style hash table probing groups of eight slots.
+# A control byte is empty (0), deleted (1), or occupied (high bit set,
+# low seven bits from the hash). A probe stops at a group with an empty
+# slot. Larger tables keep at least one slot empty per group on average,
+# counting tombstones as used. Dead slots stay in the `=wasMoved` state so
+# keys and values need no `HasDefault` and destroying the group seq releases
+# only live entries.
+const
+  GroupSize = 8
+  HighBits = 0x8080808080808080'u64
+  LowBits = 0x7f7f7f7f7f7f7f7f'u64
+  Ones = 0x0101010101010101'u64
+  HashThreshold = 4
+  defaultInitialSize* = 32
+  growthFactor = 2
+
 type
   Keyable* = concept of Hashable ## Types usable as table keys: `Hashable` plus `==`.
     func `==`(a, b: Self): bool
 
-  HashEntry = object
-    fullhash: Hash
-    position: int # index into `data`; 1 based so that 0 means "unfilled"
-  Table*[K, V] = object ## Generic hash map storing key/value pairs (linear scan when tiny, open addressing otherwise).
-    data: seq[(K, V)]
-    hashes: seq[HashEntry]
+  TableGroup[K, V] = object
+    ctrl: uint64
+    keys: array[GroupSize, K]
+    vals: array[GroupSize, V]
+
+  Table*[K, V] = object ## Generic hash map storing key/value pairs in a Swiss-style hash table.
+    groups: seq[TableGroup[K, V]]
+    count: int
+    used: int # Live entries plus deleted slots.
 
 func mustRehash(length, counter: int): bool {.inline.} =
   result = (length < counter div 2 + counter) or (length - counter < 4)
+
+func initGroup[K, V](g: var TableGroup[K, V]) {.inline.} =
+  g.ctrl = 0
+  for j in 0 ..< GroupSize:
+    `=wasMoved`(g.keys[j])
+    `=wasMoved`(g.vals[j])
+
+func newGroups[K, V](size: int): seq[TableGroup[K, V]] {.requires: size >= 0.} =
+  result = newSeqUninit[TableGroup[K, V]](size)
+  for i in 0 ..< result.len:
+    initGroup(result[i])
+
+func takeVal[T](x: var T): T {.nodestroy, inline.} =
+  # Move `x` out without `HasDefault`, leaving it in the `=wasMoved` state.
+  result = x
+  `=wasMoved`(x)
+
+func clearSlot[T](x: var T) {.inline.} =
+  # Release a live slot without `HasDefault`, leaving it in `=wasMoved` state.
+  `=destroy`(x)
+  `=wasMoved`(x)
+
+func mixedHash(h: Hash): Hash {.inline.} =
+  # Integer hashes are the identity. Mix high bits into both the group
+  # and the fingerprint, even for IDs that differ only in the top byte.
+  var x = h
+  when sizeof(Hash) == 8:
+    # SplitMix64 finalizer.
+    x = (x xor (x shr 30)) * 0xbf58476d1ce4e5b9'u
+    x = (x xor (x shr 27)) * 0x94d049bb133111eb'u
+    result = x xor (x shr 31)
+  else:
+    # Same 32-bit mixer as `probeStart`.
+    x = (x xor (x shr 16)) * 0x45d9f3b'u
+    x = (x xor (x shr 16)) * 0x45d9f3b'u
+    result = x xor (x shr 16)
+
+func fingerprint(h: Hash): uint64 {.inline.} =
+  uint64(h and 127'u) or 128'u64
+
+func zeroBytes(x: uint64): uint64 {.inline.} =
+  # Set the high bit of each zero byte. Clearing the high bits before the
+  # addition prevents carries between neighbouring bytes.
+  not (((x and LowBits) + LowBits) or x or LowBits)
+
+func firstSlot(mask: uint64): int {.inline, ensures: 0 <= result and result < GroupSize.} =
+  # Move the first matching bit to the low end of its byte. Multiplying
+  # shifts the corresponding index into the top byte.
+  # This is trailingZeroBits(mask) div 8 without a per-bit loop.
+  let bit = (mask and (0'u64 - mask)) shr 7
+  result = int(((bit * 0x0001020304050607'u64) shr 56) and 7'u64)
+
+func copyGroup[K, V](dest: var TableGroup[K, V]; src: TableGroup[K, V]) {.inline.} =
+  let ctrl = src.ctrl
+  if ctrl != 0:
+    dest.ctrl = ctrl
+    var occupied = ctrl and HighBits
+    while occupied != 0:
+      let j = firstSlot(occupied)
+      dest.keys[j] = src.keys[j]
+      dest.vals[j] = src.vals[j]
+      occupied = occupied and (occupied - 1)
+
+func `=wasMoved`[K, V](t: var Table[K, V]) {.inline.} =
+  `=wasMoved`(t.groups)
+  t.count = 0
+  t.used = 0
+
+func `=dup`[K, V](src: Table[K, V]): Table[K, V] =
+  # A refused allocation leaves a seq empty. Copy only occupied slots so
+  # dead slots in `=wasMoved` state (uninitialized for trivial types) are never read.
+  result = Table[K, V]()
+  if src.count > 0:
+    result.groups = newGroups[K, V](src.groups.len)
+    if result.groups.len == src.groups.len:
+      for i in 0 ..< src.groups.len:
+        copyGroup(result.groups[i], src.groups[i])
+      result.count = src.count
+      result.used = src.used
+
+func `=copy`[K, V](dest: var Table[K, V]; src: Table[K, V]) =
+  if dest.groups.rawData != nil and dest.groups.rawData == src.groups.rawData:
+    return
+  var tmp = `=dup`(src)
+  if tmp.count == src.count:
+    dest = ensureMove tmp
+
+func setControl(ctrl: var uint64; j: int; tag: uint64) {.inline.} =
+  let shift = j * 8
+  ctrl = (ctrl and not (255'u64 shl shift)) or (tag shl shift)
+
+func setEntry[K, V](g: var TableGroup[K, V]; j: int; tag: uint64;
+                    key: sink K; val: sink V) {.
+    inline, requires: 0 <= j and j < GroupSize.} =
+  setControl(g.ctrl, j, tag)
+  g.keys[j] = key
+  g.vals[j] = val
+
+func removeEntry[K, V](g: var TableGroup[K, V]; j: int; tag: uint64) {.
+    inline, requires: 0 <= j and j < GroupSize.} =
+  setControl(g.ctrl, j, tag)
+  clearSlot(g.keys[j])
+  clearSlot(g.vals[j])
+
+func popEntry[K, V](g: var TableGroup[K, V]; j: int; tag: uint64; val: var V) {.
+    inline, requires: 0 <= j and j < GroupSize.} =
+  setControl(g.ctrl, j, tag)
+  clearSlot(g.keys[j])
+  val = takeVal(g.vals[j])
+
+func clearGroup[K, V](g: var TableGroup[K, V]) {.inline.} =
+  let ctrl = g.ctrl
+  if ctrl != 0:
+    var occupied = ctrl and HighBits
+    while occupied != 0:
+      let j = firstSlot(occupied)
+      clearSlot(g.keys[j])
+      clearSlot(g.vals[j])
+      occupied = occupied and (occupied - 1)
+    g.ctrl = 0
+
+iterator probes(h: Hash; n: int): int =
+  # Triangular offsets visit every group once for a power-of-two size.
+  var i = int((h shr 7) and uint(n - 1))
+  for step in 0 ..< n:
+    yield i
+    i = (i + step + 1) and (n - 1)
+
+func match[K: Keyable, V](g: TableGroup[K, V]; k: K; pattern: uint64): int {.inline.} =
+  var candidates = zeroBytes(g.ctrl xor pattern)
+  while candidates != 0:
+    let j = firstSlot(candidates)
+    if g.keys[j] == k: return j
+    candidates = candidates and (candidates - 1)
+  result = -1
+
+func lookup[K: Keyable, V](t: Table[K, V]; k: K; h: Hash): int {.inline.} =
+  # Non-negative result is the matching slot `group * GroupSize + slot`.
+  # Negative result encodes the first vacant group on the probe path as `-1 - group`.
+  let pattern = fingerprint(h) * Ones
+  if t.groups.len == 1: return match(t.groups[0], k, pattern)
+  var firstVacant = -1
+  for i in probes(h, t.groups.len):
+    {.assume: 0 <= i and i < t.groups.len.}
+    let j = match(t.groups[i], k, pattern)
+    if j >= 0: return i * GroupSize + j
+    let ctrl = t.groups[i].ctrl
+    if zeroBytes(ctrl) != 0:
+      return -1 - (if firstVacant >= 0: firstVacant else: i)
+    if firstVacant < 0 and (ctrl and HighBits) != HighBits:
+      firstVacant = i
+  result = if firstVacant >= 0: -1 - firstVacant else: -1
+
+func findSlot[K: Keyable, V](t: Table[K, V]; k: K): int {.inline.} =
+  if t.count == 0: -1
+  else: lookup(t, k, mixedHash(hash(k)))
+
+func vacantGroup[K, V](groups: seq[TableGroup[K, V]]; h: Hash): int {.
+    inline, ensures: 0 <= result and result < groups.len.} =
+  for i in probes(h, groups.len):
+    {.assume: 0 <= i and i < groups.len.}
+    if (groups[i].ctrl and HighBits) != HighBits: return i
+  # The load limit guarantees a free slot even if all keys collide.
+  raiseAssert "Table has no free slot"
+
+func place[K, V](t: var Table[K, V]; i: int; h: Hash; key: sink K; val: sink V): int {.
+    inline, requires: 0 <= i and i < t.groups.len.} =
+  let ctrl = t.groups[i].ctrl
+  # Deletion never mixes empty slots and tombstones in one group.
+  if zeroBytes(ctrl) != 0: inc t.used
+  let j = firstSlot(not ctrl and HighBits)
+  setEntry(t.groups[i], j, fingerprint(h), key, val)
+  inc t.count
+  result = i * GroupSize + j
+
+func clear*[K, V](t: var Table[K, V]) =
+  ## Remove all entries from `t` and keep the allocated groups for reuse.
+  if t.used == 0: return
+  for i in 0 ..< t.groups.len:
+    clearGroup(t.groups[i])
+  t.count = 0
+  t.used = 0
+
+func rebuild[K: Keyable, V](t: var Table[K, V]; size: int): bool {.requires: size >= 0.} =
+  var fresh = Table[K, V](groups: newGroups[K, V](size))
+  if fresh.groups.len == 0: return false
+  for i in 0 ..< t.groups.len:
+    var occupied = t.groups[i].ctrl and HighBits
+    while occupied != 0:
+      let j = firstSlot(occupied)
+      let h = mixedHash(hash(t.groups[i].keys[j]))
+      let dest = vacantGroup(fresh.groups, h)
+      let k = takeVal(t.groups[i].keys[j])
+      {.assume: 0 <= i and i < t.groups.len.}
+      let v = takeVal(t.groups[i].vals[j])
+      discard place(fresh, dest, h, k, v)
+      occupied = occupied and (occupied - 1)
+  t = ensureMove fresh
+  result = true
+
+func insertNew[K: Keyable, V](t: var Table[K, V]; key: sink K; val: sink V;
+                              h: Hash; group: int): int {.inline.} =
+  if t.groups.len == 0:
+    t.groups = newGroups[K, V](1)
+    if t.groups.len == 0: return -1
+  var i = group
+  if t.groups.len == 1:
+    # A single group has no probe chain to terminate or tombstones to skip.
+    if t.count < GroupSize:
+      return place(t, 0, h, key, val)
+    if not rebuild(t, 2): return -1
+    i = -1
+  elif t.count == 0 and t.used > 0:
+    # Reclaim tombstone-only storage in place without allocating a second buffer.
+    clear(t)
+    i = -1
+  let n = t.groups.len
+  if i < 0:
+    i = vacantGroup(t.groups, h)
+  else:
+    {.assume: 0 <= i and i < t.groups.len.}
+  if t.used >= n * (GroupSize - 1) and zeroBytes(t.groups[i].ctrl) != 0:
+    # Reusing a deleted slot consumes no extra space. When at least one
+    # slot per group can be recovered, discard the tombstones without growing.
+    let size = if t.count <= n * (GroupSize - 2): n else: n * 2
+    if not rebuild(t, size): return -1
+    i = vacantGroup(t.groups, h)
+  result = place(t, i, h, key, val)
+
+func groupsFor(initialSize: int): int {.ensures: result >= 0.} =
+  if initialSize <= 0:
+    return 0
+  if initialSize <= GroupSize:
+    return 1
+  result = 2
+  while result <= (high(int) div (GroupSize - 1)) div 2 and
+      result * (GroupSize - 1) < initialSize:
+    result = result shl 1
+  # Bounded above by `(high(int) div (GroupSize - 1))`, so shifting cannot wrap.
+  {.assume: result >= 0.}
+
+func initTable*[K, V](initialSize = 0): Table[K, V] =
+  ## Creates an empty table, optionally preallocating groups for `initialSize`
+  ## entries. When `initialSize <= 0` (the default), the first insertion
+  ## allocates one group.
+  let n = groupsFor(initialSize)
+  if n == 0:
+    Table[K, V]()
+  else:
+    Table[K, V](groups: newGroups[K, V](n))
+
+func contains*[K: Keyable, V](t: Table[K, V]; k: K): bool {.inline.} =
+  ## True if `k` is stored in `t`.
+  findSlot(t, k) >= 0
+
+func hasKey*[K: Keyable, V](t: Table[K, V]; k: K): bool {.inline.} =
+  ## Alias for `contains`.
+  contains(t, k)
+
+func hasKeyOrPut*[K: Keyable, V](t: var Table[K, V]; key: K; val: V): bool =
+  ## True when `key` is present; otherwise inserts it with `val` and returns
+  ## false.
+  let h = mixedHash(hash(key))
+  var group = -1
+  if t.count > 0:
+    let pos = lookup(t, key, h)
+    if pos >= 0: return true
+    group = -1 - pos
+  discard insertNew(t, key, val, h, group)
+  result = false
+
+func getOrDefault*[K: Keyable, V: HasDefault](t: Table[K, V]; k: K): V =
+  let pos = findSlot(t, k)
+  if pos >= 0:
+    let i = pos div GroupSize
+    let j = pos and (GroupSize - 1)
+    {.assume: 0 <= i and i < t.groups.len.}
+    t.groups[i].vals[j]
+  else:
+    default(V)
+
+func getOrDefault*[K: Keyable, V](t: Table[K, V]; k: K; fallback: V): V =
+  ## Return `t[k]` if the key is present, otherwise `fallback`.
+  let pos = findSlot(t, k)
+  if pos >= 0:
+    let i = pos div GroupSize
+    let j = pos and (GroupSize - 1)
+    {.assume: 0 <= i and i < t.groups.len.}
+    t.groups[i].vals[j]
+  else:
+    fallback
+
+func getOrQuit*[K: Keyable, V](t: Table[K, V]; k: K): var V =
+  ## Like `[]`, but terminates the program if `k` is missing (after `assert`).
+  let pos = findSlot(t, k)
+  if pos < 0:
+    raiseAssert "key not found"
+  let i = pos div GroupSize
+  let j = pos and (GroupSize - 1)
+  {.assume: 0 <= i and i < t.groups.len.}
+  t.groups[i].vals[j]
+
+when defined(nimony):
+  func `[]`*[K: Keyable, V](t: Table[K, V]; k: K): var V {.raises.} =
+    ## Retrieves `k`'s value or raises `KeyError` when absent.
+    let pos = findSlot(t, k)
+    if pos < 0:
+      raise KeyError
+    let i = pos div GroupSize
+    let j = pos and (GroupSize - 1)
+    {.assume: 0 <= i and i < t.groups.len.}
+    t.groups[i].vals[j]
+
+else:
+  func `[]`*[K, V](t: var Table[K, V]; k: K): var V {.raises.} =
+    let pos = findSlot(t, k)
+    if pos < 0:
+      raise KeyError
+    let i = pos div GroupSize
+    let j = pos and (GroupSize - 1)
+    {.assume: 0 <= i and i < t.groups.len.}
+    t.groups[i].vals[j]
+
+  func `[]`*[K, V](t: Table[K, V]; k: K): V {.raises.} =
+    let pos = findSlot(t, k)
+    if pos < 0:
+      raise KeyError
+    let i = pos div GroupSize
+    let j = pos and (GroupSize - 1)
+    {.assume: 0 <= i and i < t.groups.len.}
+    t.groups[i].vals[j]
+
+func `[]=`*[K: Keyable, V](t: var Table[K, V]; k: sink K; v: sink V) =
+  ## Inserts or updates `k` with `v`.
+  let h = mixedHash(hash(k))
+  var group = -1
+  if t.count > 0:
+    let pos = lookup(t, k, h)
+    if pos >= 0:
+      let i = pos div GroupSize
+      let j = pos and (GroupSize - 1)
+      {.assume: 0 <= i and i < t.groups.len.}
+      t.groups[i].vals[j] = v
+      return
+    group = -1 - pos
+  discard insertNew(t, k, v, h, group)
+
+func mgetOrPut*[K: Keyable, V](t: var Table[K, V]; k: sink K; v: sink V): var V =
+  ## Returns `t[k]`, inserting `v` when `k` was missing; result is mutable.
+  let h = mixedHash(hash(k))
+  var pos = -1
+  var group = -1
+  if t.count > 0:
+    pos = lookup(t, k, h)
+    if pos < 0:
+      group = -1 - pos
+  if pos < 0:
+    pos = insertNew(t, k, v, h, group)
+    if pos < 0:
+      raiseAssert "out of memory"
+  let i = pos div GroupSize
+  let j = pos and (GroupSize - 1)
+  {.assume: 0 <= i and i < t.groups.len.}
+  result = t.groups[i].vals[j]
+
+func mgetOrPut*[K: Keyable, V: HasDefault](t: var Table[K, V];
+    k: sink K): var V =
+  mgetOrPut(t, k, default(V))
+
+func len*[K, V](t: Table[K, V]): int {.inline.} =
+  ## Number of key/value pairs stored in `t`.
+  t.count
+
+iterator pairs*[K, V](t: Table[K, V]): (lent K, lent V) =
+  ## Yields every `(key, value)` stored in `t`.
+  if t.count > 0:
+    for i in 0 ..< t.groups.len:
+      var occupied = t.groups[i].ctrl and HighBits
+      while occupied != 0:
+        let j = firstSlot(occupied)
+        yield (t.groups[i].keys[j], t.groups[i].vals[j])
+        occupied = occupied and (occupied - 1)
+
+iterator mpairs*[K, V](t: Table[K, V]): (lent K, var V) =
+  ## Mutable variant of `pairs` (values can be updated in place).
+  if t.count > 0:
+    for i in 0 ..< t.groups.len:
+      var occupied = t.groups[i].ctrl and HighBits
+      while occupied != 0:
+        let j = firstSlot(occupied)
+        yield (t.groups[i].keys[j], t.groups[i].vals[j])
+        occupied = occupied and (occupied - 1)
+
+iterator keys*[K, V](t: Table[K, V]): lent K =
+  if t.count > 0:
+    for i in 0 ..< t.groups.len:
+      var occupied = t.groups[i].ctrl and HighBits
+      while occupied != 0:
+        yield t.groups[i].keys[firstSlot(occupied)]
+        occupied = occupied and (occupied - 1)
+
+iterator values*[K, V](t: Table[K, V]): lent V =
+  if t.count > 0:
+    for i in 0 ..< t.groups.len:
+      var occupied = t.groups[i].ctrl and HighBits
+      while occupied != 0:
+        yield t.groups[i].vals[firstSlot(occupied)]
+        occupied = occupied and (occupied - 1)
+
+iterator mvalues*[K, V](t: var Table[K, V]): var V =
+  if t.count > 0:
+    for i in 0 ..< t.groups.len:
+      var occupied = t.groups[i].ctrl and HighBits
+      while occupied != 0:
+        yield t.groups[i].vals[firstSlot(occupied)]
+        occupied = occupied and (occupied - 1)
+
+func del*[K: Keyable, V](t: var Table[K, V]; k: K) =
+  ## Removes `k` from `t`; does nothing when it is absent.
+  let pos = findSlot(t, k)
+  if pos < 0: return
+  let i = pos div GroupSize
+  let j = pos and (GroupSize - 1)
+  {.assume: 0 <= i and i < t.groups.len.}
+  # A probe can only have passed this group if it had no empty slots.
+  let tombstone = t.groups.len > 1 and zeroBytes(t.groups[i].ctrl) == 0
+  if not tombstone: dec t.used
+  removeEntry(t.groups[i], j, uint64(tombstone))
+  dec t.count
+
+func pop*[K: Keyable, V](t: var Table[K, V]; key: K; val: var V): bool =
+  ## Removes `key` and stores its value in `val`.
+  let pos = findSlot(t, key)
+  if pos < 0: return false
+  let i = pos div GroupSize
+  let j = pos and (GroupSize - 1)
+  {.assume: 0 <= i and i < t.groups.len.}
+  let tombstone = t.groups.len > 1 and zeroBytes(t.groups[i].ctrl) == 0
+  if not tombstone: dec t.used
+  popEntry(t.groups[i], j, uint64(tombstone), val)
+  dec t.count
+  result = true
+
+func take*[K: Keyable, V](t: var Table[K, V]; key: K; val: var V): bool {.inline.} =
+  pop(t, key, val)
+
+func toTable*[K: Keyable, V](pairs: openArray[(K, V)]): Table[K, V] =
+  ## Creates a table containing `pairs`.
+  result = initTable[K, V](pairs.len)
+  for (key, val) in pairs:
+    result[key] = val
+
+func `$`*[K: Stringable, V: Stringable](t: Table[K, V]): string =
+  if t.count == 0:
+    return "{:}"
+  result = "{"
+  var first = true
+  for k, v in pairs(t):
+    if not first:
+      result.add ", "
+    first = false
+    result.addQuoted k
+    result.add ": "
+    result.addQuoted v
+  result.add "}"
+
+func `==`*[K: Keyable, V: Equatable](s, t: Table[K, V]): bool =
+  ## Content equality: insertion order and internal group layout do not matter.
+  if s.count != t.count:
+    return false
+  for k, v in pairs(s):
+    let pos = findSlot(t, k)
+    if pos < 0:
+      return false
+    let i = pos div GroupSize
+    let j = pos and (GroupSize - 1)
+    {.assume: 0 <= i and i < t.groups.len.}
+    if t.groups[i].vals[j] != v:
+      return false
+  true
+
+# --------------------------- OrderedTable --------------------------------
+
+type
+  HashEntry = object
+    fullhash: Hash
+    position: int # index into `data`; 1 based so that 0 means "unfilled"
+
+  OrderedTable*[K, V] = object ## Hash table that remembers insertion order.
+    data: seq[(K, V)]
+    hashes: seq[HashEntry]
 
 func isIndexed(a: HashEntry): bool {.inline.} = a.position > 0
 
@@ -49,21 +559,16 @@ func resize(t: var seq[HashEntry]) =
       s[emptySlot(s, t[i].fullhash)] = t[i]
   t = ensureMove s
 
-const
-  HashThreshold = 4
-  defaultInitialSize* = 32
-  growthFactor = 2
-
-func readHash[K: Keyable, V](t: Table[K, V]; k: K): Hash {.inline.} =
+func otReadHash[K: Keyable, V](t: OrderedTable[K, V]; k: K): Hash {.inline.} =
   ## The hash a lookup needs. Tiny tables are scanned linearly.
   if t.hashes.len > 0: hash(k) else: 0
 
-func writeHash[K: Keyable, V](t: Table[K, V]; k: K): Hash {.inline.} =
+func otWriteHash[K: Keyable, V](t: OrderedTable[K, V]; k: K): Hash {.inline.} =
   ## The hash an insert needs. An insert can build the index, so this also
   ## hashes when `data` is about to cross `HashThreshold`.
   if t.hashes.len > 0 or t.data.len >= HashThreshold: hash(k) else: 0
 
-func rebuildHashPart[K: Keyable, V](t: var Table[K, V]) =
+func otRebuildHashPart[K: Keyable, V](t: var OrderedTable[K, V]) =
   ## Rebuilds the index after `data` was reordered. Drops the index when the
   ## dense part is small enough to scan.
   if t.data.len > HashThreshold:
@@ -80,16 +585,10 @@ func rebuildHashPart[K: Keyable, V](t: var Table[K, V]) =
   else:
     t.hashes.shrink(0)
 
-func fillHashPart[K: Keyable, V](t: var Table[K, V]) =
+func otFillHashPart[K: Keyable, V](t: var OrderedTable[K, V]) =
   ## Builds a COMPLETE index for `data`, or leaves `hashes` empty.
-  ##
-  ## Sized for what `data` already holds rather than a fixed minimum: this runs
-  ## again after an earlier attempt could not allocate, by which time `data` may
-  ## be far past `HashThreshold`, and an index too small for it would leave
-  ## `emptySlot` with no free slot to find.
   var cap = HashThreshold*2
   while mustRehash(cap, t.data.len): cap = cap * 2
-  # doubled from a positive start and only until it outgrows `data`
   {.assume: cap > 0.}
   t.hashes = newSeq[HashEntry](cap)
   if t.hashes.len == 0: return
@@ -97,252 +596,39 @@ func fillHashPart[K: Keyable, V](t: var Table[K, V]) =
     let fullhash = hash(t.data[i][0])
     t.hashes[emptySlot(t.hashes, fullhash)] = HashEntry(fullhash: fullhash, position: i+1)
 
-func rawGet[K: Keyable, V](t: Table[K, V]; k: K; kh: Hash): int {.
+func otRawGet[K: Keyable, V](t: OrderedTable[K, V]; k: K; kh: Hash): int {.
     ensures: result < t.data.len.} =
   if t.data.len <= HashThreshold or t.hashes.len == 0:
-    # No index: either the table is still tiny, or the index could not be
-    # allocated. A linear scan is slow but correct, and correctness is what
-    # matters here -- answering "absent" would make `[]=` store a second copy
-    # of a key that is already present.
     for i in 0 ..< t.data.len:
       if t.data[i][0] == k: return i
   else:
     var h = probeStart(kh)
     while isIndexed(t.hashes[h and high(t.hashes).uint]):
       let d = t.hashes[h and high(t.hashes).uint]
-      # `position` points into `data` for every filled entry; an entry that
-      # does not is no match rather than a read past its end
       if d.fullhash == kh and d.position >= 1 and d.position <= t.data.len and
           t.data[d.position-1][0] == k:
         return d.position-1
       inc h
   result = -1
 
-func contains*[K: Keyable, V](t: Table[K, V]; k: K): bool {.inline.} =
-  ## True if `k` is stored in `t`.
-  let hc = readHash(t, k)
-  rawGet(t, k, hc) >= 0
-
-func hasKey*[K: Keyable, V](t: Table[K, V]; k: K): bool {.inline.} =
-  ## Alias for `contains`.
-  contains(t, k)
-
-func hasKeyOrPut*[K: Keyable, V](t: var Table[K, V]; key: K; val: V): bool =
-  ## True when `key` is present; otherwise inserts it with `val` and returns
-  ## false.
-  let hc = writeHash(t, key)
-  let index = rawGet(t, key, hc)
-  if index >= 0:
-    result = true
-  else:
-    rawPut(t, key, val, hc)
-    result = false
-
-func getOrDefault*[K: Keyable, V: HasDefault](t: Table[K, V]; k: K): V =
-  let hc = readHash(t, k)
-  let idx = rawGet(t, k, hc)
-  if idx >= 0:
-    t.data[idx][1]
-  else:
-    default(V)
-
-func getOrDefault*[K: Keyable, V](t: Table[K, V]; k: K; fallback: V): V =
-  ## Return `t[k]` if the key is present, otherwise `fallback`.
-  let hc = readHash(t, k)
-  let idx = rawGet(t, k, hc)
-  if idx >= 0:
-    t.data[idx][1]
-  else:
-    fallback
-
-func getOrQuit*[K: Keyable, V](t: Table[K, V]; k: K): var V =
-  ## Like `[]`, but terminates the program if `k` is missing (after `assert`).
-  let hc = readHash(t, k)
-  let idx = rawGet(t, k, hc)
-  if idx < 0:
-    raiseAssert "key not found"
-  t.data[idx][1]
-
-when defined(nimony):
-  func `[]`*[K: Keyable, V](t: Table[K, V]; k: K): var V {.raises.} =
-    ## Retrieves `k`'s value or raises `KeyError` when absent.
-    let hc = readHash(t, k)
-    let idx = rawGet(t, k, hc)
-    if idx < 0:
-      raise KeyError
-    t.data[idx][1]
-
-else:
-  func `[]`*[K, V](t: var Table[K, V]; k: K): var V {.raises.} =
-    let hc = readHash(t, k)
-    let idx = rawGet(t, k, hc)
-    if idx < 0:
-      raise KeyError
-    t.data[idx][1]
-
-  func `[]`*[K, V](t: Table[K, V]; k: K): V {.raises.} =
-    let hc = readHash(t, k)
-    let idx = rawGet(t, k, hc)
-    if idx < 0:
-      raise KeyError
-    t.data[idx][1]
-
-func rawPut[K: Keyable, V](t: var Table[K, V]; k: sink K; v: sink V; h: Hash) =
+func otRawPut[K: Keyable, V](t: var OrderedTable[K, V]; k: sink K; v: sink V; h: Hash) =
   if t.hashes.len == 0:
-    # `fillHashPart` is the only thing that builds an index from `data`;
-    # `resize` merely grows an existing one, so using it here would leave an
-    # index that is non-empty and yet missing every key already stored, and
-    # `rawGet` would trust it.
     if t.data.len >= HashThreshold:
-      fillHashPart t
+      otFillHashPart t
   elif mustRehash(t.hashes.len, t.data.len):
     resize t.hashes
     if mustRehash(t.hashes.len, t.data.len):
-      # The index could not grow. Storing the pair anyway would eventually fill
-      # every slot, and both probe loops in this module assume a free slot
-      # exists -- a lookup for an absent key would then never terminate. Refuse
-      # the insert instead: it is an allocation failure like any other, and the
-      # table stays consistent and usable.
       return
   let oldLen = t.data.len
   t.data.add (k, v)
-  # Two ways this can have no new entry to index: an index that could not be
-  # allocated (`hashes` empty), or an `add` that could not allocate -- which
-  # leaves `data` untouched, so `data.len` is the test. Indexing anyway would
-  # write a slot whose `position` names an old pair: `rawGet` compares keys and
-  # so never matches it, but it stays filled forever, and enough of them make
-  # `emptySlot` spin on a probe sequence with no free slot left.
   if t.data.len > oldLen and t.hashes.len > 0:
     t.hashes[emptySlot(t.hashes, h)] = HashEntry(fullhash: h, position: t.data.len)
 
-func `[]=`*[K: Keyable, V](t: var Table[K, V]; k: sink K; v: sink V) =
-  ## Inserts or updates `k` with `v`.
-  let hc = writeHash(t, k)
-  let idx = rawGet(t, k, hc)
-  if idx >= 0:
-    t.data[idx][1] = v
-  else:
-    rawPut(t, k, v, hc)
-
-func mgetOrPut*[K: Keyable, V](t: var Table[K, V]; k: sink K; v: sink V): var V =
-  ## Returns `t[k]`, inserting `v` when `k` was missing; result is mutable.
-  let hc = writeHash(t, k)
-  var idx = rawGet(t, k, hc)
-  if idx < 0:
-    let oldLen = t.data.len
-    rawPut(t, k, v, hc)
-    idx = t.data.len-1
-    # When the insert was refused, `data.len-1` names the pair before the one
-    # asked for, so a reference to someone else's value would escape. Both tests
-    # matter: `idx < 0` for a table that is still empty, and `len <= oldLen` for
-    # a refusal that left a non-empty one. Keeping `idx < 0` explicit is also
-    # what tells the contract prover that the index below is in range.
-    if idx < 0 or t.data.len <= oldLen:
-      raiseAssert "out of memory"
-  result = t.data[idx][1]
-
-func mgetOrPut*[K: Keyable, V: HasDefault](t: var Table[K, V];
-    k: sink K): var V =
-  mgetOrPut(t, k, default(V))
-
-func len*[K, V](t: Table[K, V]): int {.inline.} =
-  ## Number of key/value pairs stored in `t`.
-  t.data.len
-
-iterator pairs*[K, V](t: Table[K, V]): (lent K, lent V) =
-  ## Yields every `(key, value)` stored in `t`.
-  for i in 0 ..< t.data.len:
-    yield (t.data[i][0], t.data[i][1])
-
-iterator mpairs*[K, V](t: Table[K, V]): (lent K, var V) =
-  ## Mutable variant of `pairs` (values can be updated in place).
-  for i in 0 ..< t.data.len:
-    yield (t.data[i][0], t.data[i][1])
-
-iterator keys*[K, V](t: Table[K, V]): lent K =
-  for i in 0 ..< t.data.len:
-    yield t.data[i][0]
-
-iterator values*[K, V](t: Table[K, V]): lent V =
-  for i in 0 ..< t.data.len:
-    yield t.data[i][1]
-
-iterator mvalues*[K, V](t: var Table[K, V]): var V =
-  for i in 0 ..< t.data.len:
-    yield t.data[i][1]
-
-func slotOf(s: seq[HashEntry]; h: Hash; position: int): int {.
-    ensures: result < s.len.} =
-  ## The index slot that holds `position`, found along `h`'s probe sequence,
-  ## or -1 when no slot does.
-  result = -1
-  if s.len == 0: return
-  var i = probeStart(h)
-  while isIndexed(s[i and high(s).uint]):
-    if s[i and high(s).uint].position == position:
-      return int(i and high(s).uint)
-    inc i
-
-func removeSlot(s: var seq[HashEntry]; slot: int) {.
-    requires: 0 <= slot and slot < s.len.} =
-  ## Backward-shift deletion: empties `slot` and moves later entries of the
-  ## probe run back into the gap, so no tombstone is needed. An entry may
-  ## move to the gap only if its home slot is not cyclically within
-  ## (gap, entry], or a lookup starting at its home would stop at the gap.
-  let mask = s.len - 1
-  var gap = slot
-  var j = slot
-  while true:
-    j = (j + 1) and mask
-    {.assume: 0 <= j and j < s.len.}
-    if not isIndexed(s[j]): break
-    let home = int(probeStart(s[j].fullhash) and uint(mask))
-    let reachable = if gap <= j: gap < home and home <= j
-                    else: gap < home or home <= j
-    if not reachable:
-      {.assume: 0 <= gap and gap < s.len.}
-      s[gap] = s[j]
-      gap = j
-  {.assume: 0 <= gap and gap < s.len.}
-  s[gap] = HashEntry()
-
-func del*[K: Keyable, V](t: var Table[K, V]; k: K) =
-  ## Removes `k` from `t`; does nothing when it is absent. Like `seq.del` this
-  ## is O(1) and does not preserve the order: the last pair takes the place of
-  ## the removed one. `OrderedTable.del` keeps the order.
-  let hc = readHash(t, k)
-  let idx = rawGet(t, k, hc)
-  if idx < 0: return
-  let last = t.data.len - 1
-  if t.hashes.len > 0:
-    let lastHash = hash(t.data[last][0])
-    let s = slotOf(t.hashes, hc, idx+1)
-    if s >= 0: removeSlot(t.hashes, s)
-    let m = slotOf(t.hashes, lastHash, last+1)
-    if m >= 0: t.hashes[m].position = idx+1
-  {.assume: 0 <= idx and idx <= last and last == t.data.len - 1.}
-  swap t.data[idx], t.data[last]
-  t.data.shrink(last)
-
-func pop*[K: Keyable, V: HasDefault](t: var Table[K, V]; key: K; val: var V): bool =
-  ## Removes `key` and stores its value in `val`.
-  let hc = readHash(t, key)
-  let index = rawGet(t, key, hc)
-  if index < 0:
-    result = false
-  else:
-    val = move(t.data[index][1])
-    del(t, key)
-    result = true
-
-func take*[K: Keyable, V: HasDefault](t: var Table[K, V]; key: K; val: var V): bool {.inline.} =
-  pop(t, key, val)
-
-func shiftDel[K: Keyable, V](t: var Table[K, V]; k: K) =
+func shiftDel[K: Keyable, V](t: var OrderedTable[K, V]; k: K) =
   ## Order-preserving `del`: shifts later entries down, then rebuilds the
   ## index because the shift renamed every entry's data position.
-  let hc = readHash(t, k)
-  let idx = rawGet(t, k, hc)
+  let hc = otReadHash(t, k)
+  let idx = otRawGet(t, k, hc)
   if idx < 0: return
   var j = idx
   while j < t.data.len - 1:
@@ -350,53 +636,7 @@ func shiftDel[K: Keyable, V](t: var Table[K, V]; k: K) =
     t.data[j] = next
     inc j
   if t.data.len > 0: t.data.shrink(t.data.len - 1)
-  rebuildHashPart(t)
-
-func initTable*[K, V](initialSize = defaultInitialSize): Table[K, V] =
-  ## Creates an empty table, reserving room for `initialSize` entries.
-  ##
-  ## The dense pair sequence can reserve capacity without exposing empty
-  ## entries; the hash index is built lazily once the table outgrows the
-  ## linear-scan threshold.
-  Table[K, V](data: newSeqOfCap[(K, V)](initialSize), hashes: @[])
-
-func toTable*[K: Keyable, V](pairs: openArray[(K, V)]): Table[K, V] =
-  ## Creates a table containing `pairs`.
-  result = initTable[K, V](pairs.len)
-  for (key, val) in pairs:
-    result[key] = val
-
-func clear*[K, V](t: var Table[K, V]) =
-  ## Remove all entries from `t`.
-  t.data.shrink(0)
-  t.hashes = @[]
-
-func `$`*[K: Stringable, V: Stringable](t: Table[K, V]): string =
-  if t.data.len == 0:
-    return "{:}"
-  result = "{"
-  var first = true
-  for i in 0 ..< t.data.len:
-    if not first:
-      result.add ", "
-    first = false
-    result.addQuoted t.data[i][0]
-    result.add ": "
-    result.addQuoted t.data[i][1]
-  result.add "}"
-
-func `==`*[K: Keyable, V: Equatable](s, t: Table[K, V]): bool =
-  ## Content equality: insertion order and internal index layout do not matter.
-  if s.data.len != t.data.len:
-    return false
-  for i in 0 ..< s.data.len:
-    let hc = readHash(t, s.data[i][0])
-    let idx = rawGet(t, s.data[i][0], hc)
-    if idx < 0 or t.data[idx][1] != s.data[i][1]:
-      return false
-  true
-
-# --------------------------- OrderedTable --------------------------------
+  otRebuildHashPart(t)
 
 func nextPowerOfTwo(x: int): int {.inline, ensures: result > 0.} =
   result = 1
@@ -427,122 +667,182 @@ func genHash[K: Hashable](key: K): Hash {.inline.} =
   if result == 0:
     result = 314159265'u
 
-type
-  OrderedTable*[K, V] = object ## Hash table that remembers insertion order.
-    inner: Table[K, V]
-
 func initOrderedTable*[K, V](
     initialSize = defaultInitialSize): OrderedTable[K, V] =
   ## Creates a new empty ordered table.
-  result = OrderedTable[K, V](inner: initTable[K, V](initialSize))
+  OrderedTable[K, V](data: newSeqOfCap[(K, V)](initialSize), hashes: @[])
+
+func `[]=`*[K: Keyable, V](t: var OrderedTable[K, V]; key: sink K;
+                          val: sink V) =
+  let hc = otWriteHash(t, key)
+  let idx = otRawGet(t, key, hc)
+  if idx >= 0:
+    t.data[idx][1] = val
+  else:
+    otRawPut(t, key, val, hc)
 
 func toOrderedTable*[K: Keyable, V](
     pairs: openArray[(K, V)]): OrderedTable[K, V] =
   ## Creates an ordered table containing `pairs`. A repeated key keeps its
   ## first position and its last value.
-  result = OrderedTable[K, V](inner: toTable(pairs))
-
-func `[]=`*[K: Keyable, V](t: var OrderedTable[K, V]; key: sink K;
-                          val: sink V) =
-  t.inner[key] = val
+  result = initOrderedTable[K, V](pairs.len)
+  for (key, val) in pairs:
+    result[key] = val
 
 when defined(nimony):
   func `[]`*[K: Keyable, V](t: OrderedTable[K, V]; key: K): var V {.raises.} =
     ## Retrieves `key`'s value or raises `KeyError` when absent.
-    t.inner[key]
+    let hc = otReadHash(t, key)
+    let idx = otRawGet(t, key, hc)
+    if idx < 0:
+      raise KeyError
+    t.data[idx][1]
 else:
   func `[]`*[K, V](t: var OrderedTable[K, V]; key: K): var V {.raises.} =
-    t.inner[key]
+    let hc = otReadHash(t, key)
+    let idx = otRawGet(t, key, hc)
+    if idx < 0:
+      raise KeyError
+    t.data[idx][1]
 
   func `[]`*[K, V](t: OrderedTable[K, V]; key: K): V {.raises.} =
-    t.inner[key]
+    let hc = otReadHash(t, key)
+    let idx = otRawGet(t, key, hc)
+    if idx < 0:
+      raise KeyError
+    t.data[idx][1]
 
 func hasKey*[K: Keyable, V](t: OrderedTable[K, V]; key: K): bool =
-  t.inner.hasKey(key)
+  let hc = otReadHash(t, key)
+  otRawGet(t, key, hc) >= 0
 
 func contains*[K: Keyable, V](t: OrderedTable[K, V]; key: K): bool {.inline.} =
-  t.inner.contains(key)
+  hasKey(t, key)
 
 func hasKeyOrPut*[K: Keyable, V](t: var OrderedTable[K, V]; key: K;
                                 val: V): bool =
-  t.inner.hasKeyOrPut(key, val)
+  let hc = otWriteHash(t, key)
+  let index = otRawGet(t, key, hc)
+  if index >= 0:
+    result = true
+  else:
+    otRawPut(t, key, val, hc)
+    result = false
 
 func getOrDefault*[K: Keyable, V: HasDefault](
     t: OrderedTable[K, V]; key: K): V =
-  t.inner.getOrDefault(key)
+  let hc = otReadHash(t, key)
+  let idx = otRawGet(t, key, hc)
+  if idx >= 0:
+    t.data[idx][1]
+  else:
+    default(V)
 
 func getOrDefault*[K: Keyable, V](t: OrderedTable[K, V]; key: K;
                                   fallback: V): V =
-  t.inner.getOrDefault(key, fallback)
+  let hc = otReadHash(t, key)
+  let idx = otRawGet(t, key, hc)
+  if idx >= 0:
+    t.data[idx][1]
+  else:
+    fallback
 
 func getOrQuit*[K: Keyable, V](t: OrderedTable[K, V]; key: K): var V =
-  t.inner.getOrQuit(key)
+  let hc = otReadHash(t, key)
+  let idx = otRawGet(t, key, hc)
+  if idx < 0:
+    raiseAssert "key not found"
+  t.data[idx][1]
 
 func mgetOrPut*[K: Keyable, V](t: var OrderedTable[K, V]; key: sink K;
                               val: sink V): var V =
-  t.inner.mgetOrPut(key, val)
+  let hc = otWriteHash(t, key)
+  var idx = otRawGet(t, key, hc)
+  if idx < 0:
+    let oldLen = t.data.len
+    otRawPut(t, key, val, hc)
+    idx = t.data.len-1
+    if idx < 0 or t.data.len <= oldLen:
+      raiseAssert "out of memory"
+  result = t.data[idx][1]
 
 func mgetOrPut*[K: Keyable, V: HasDefault](t: var OrderedTable[K, V];
     key: sink K): var V =
   mgetOrPut(t, key, default(V))
 
 func len*[K, V](t: OrderedTable[K, V]): int {.inline.} =
-  t.inner.len
+  t.data.len
 
 func del*[K: Keyable, V](t: var OrderedTable[K, V]; key: K) =
   ## Removes `key`; does nothing when it is absent. Keeps the order.
-  shiftDel(t.inner, key)
+  shiftDel(t, key)
 
 func pop*[K: Keyable, V: HasDefault](t: var OrderedTable[K, V]; key: K;
                          val: var V): bool =
-  result = t.inner.hasKey(key)
-  if result:
-    val = move(t.inner.getOrQuit(key))
-    shiftDel(t.inner, key)
+  let hc = otReadHash(t, key)
+  let idx = otRawGet(t, key, hc)
+  if idx < 0:
+    result = false
+  else:
+    val = move(t.data[idx][1])
+    shiftDel(t, key)
+    result = true
 
 func take*[K: Keyable, V: HasDefault](t: var OrderedTable[K, V]; key: K;
                           val: var V): bool {.inline.} =
   pop(t, key, val)
 
 func clear*[K, V](t: var OrderedTable[K, V]) =
-  t.inner.clear()
+  t.data.shrink(0)
+  t.hashes = @[]
 
 proc sort*[K: Keyable, V](t: var OrderedTable[K, V];
     cmp: proc (x, y: (K, V)): int; order = SortOrder.Ascending) =
   ## Sorts the dense insertion-order sequence. Lookups still work afterwards.
-  algorithm.sort(t.inner.data, cmp, order)
-  rebuildHashPart(t.inner)
+  algorithm.sort(t.data, cmp, order)
+  otRebuildHashPart(t)
 
 iterator pairs*[K, V](t: OrderedTable[K, V]): (lent K, lent V) =
-  for i in 0 ..< t.inner.data.len:
-    yield (t.inner.data[i][0], t.inner.data[i][1])
+  for i in 0 ..< t.data.len:
+    yield (t.data[i][0], t.data[i][1])
 
 iterator mpairs*[K, V](t: var OrderedTable[K, V]): (lent K, var V) =
-  for i in 0 ..< t.inner.data.len:
-    yield (t.inner.data[i][0], t.inner.data[i][1])
+  for i in 0 ..< t.data.len:
+    yield (t.data[i][0], t.data[i][1])
 
 iterator keys*[K, V](t: OrderedTable[K, V]): lent K =
-  for i in 0 ..< t.inner.data.len:
-    yield t.inner.data[i][0]
+  for i in 0 ..< t.data.len:
+    yield t.data[i][0]
 
 iterator values*[K, V](t: OrderedTable[K, V]): lent V =
-  for i in 0 ..< t.inner.data.len:
-    yield t.inner.data[i][1]
+  for i in 0 ..< t.data.len:
+    yield t.data[i][1]
 
 iterator mvalues*[K, V](t: var OrderedTable[K, V]): var V =
-  for i in 0 ..< t.inner.data.len:
-    yield t.inner.data[i][1]
+  for i in 0 ..< t.data.len:
+    yield t.data[i][1]
 
 func `$`*[K: Stringable, V: Stringable](t: OrderedTable[K, V]): string =
-  result = $t.inner
+  if t.data.len == 0:
+    return "{:}"
+  result = "{"
+  var first = true
+  for i in 0 ..< t.data.len:
+    if not first:
+      result.add ", "
+    first = false
+    result.addQuoted t.data[i][0]
+    result.add ": "
+    result.addQuoted t.data[i][1]
+  result.add "}"
 
 func `==`*[K: Keyable, V: Equatable](s, t: OrderedTable[K, V]): bool =
   ## Ordered equality: both the contents and the order must match.
-  if s.inner.data.len != t.inner.data.len:
+  if s.data.len != t.data.len:
     return false
-  for i in 0 ..< s.inner.data.len:
-    if s.inner.data[i][0] != t.inner.data[i][0] or
-        s.inner.data[i][1] != t.inner.data[i][1]:
+  for i in 0 ..< s.data.len:
+    if s.data[i][0] != t.data[i][0] or
+        s.data[i][1] != t.data[i][1]:
       return false
   true
 

@@ -12,10 +12,22 @@ func tablesRoundTrip(): int {.raises.} =
   for i in 0 ..< 20:
     t[$i] = i
   t.del("3")
-  result = t.getOrDefault("7") + t.getOrDefault("3", 100) + t.len
-  if t.hasKey("5"):
-    result = result + t["5"]
-  result = result + t.mgetOrPut("x", 1)
+  assert not t.hasKeyOrPut("3", 3)
+  assert t.hasKeyOrPut("3", 99)
+  var popped = 0
+  assert t.pop("3", popped) and popped == 3
+  var copy = t
+  `=copy`(copy, copy)
+  var dest = initTable[string, int]()
+  dest["old"] = 999
+  `=copy`(dest, copy)
+  assert dest == t
+  result = dest.getOrDefault("7") + dest.getOrDefault("3", 100) + dest.len
+  if dest.hasKey("5"):
+    result = result + dest["5"]
+  result = result + dest.mgetOrPut("x", 1)
+  t.clear()
+  assert t.len == 0
 
 proc stripesRoundTrip(): int =
   var s = default(FifoStripe[int])

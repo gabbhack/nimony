@@ -1,4 +1,4 @@
-import std/[hashes, assertions, tables, algorithm]
+import std/[hashes, assertions, tables, algorithm, deques]
 
 var hashCalls = 0
 
@@ -110,9 +110,9 @@ block:
   assert t.getOrQuit(11) == 110
 
 block:
-  # Tiny tables do not call `hash` at all; the fifth insertion builds the index.
+  # Tiny OrderedTables do not call `hash` at all; the fifth insertion builds the index.
   hashCalls = 0
-  var t = initTable[ProbeKey, int]()
+  var t = initOrderedTable[ProbeKey, int]()
   for i in 0 ..< 4:
     t[ProbeKey(value: i)] = i
   assert hashCalls == 0
@@ -125,32 +125,31 @@ block:
   assert hashCalls > 5
 
 block:
-  # Tables with at most four entries keep their pairs in insertion order and do
-  # not build the hash index. Deleting moves the last pair into the gap, like
-  # `seq.del`; the fifth entry switches to the indexed representation.
+  # Small SwissTable: single group holds up to eight entries, updates, deletes,
+  # reuses slots, and grows cleanly.
   var t = initTable[int, string]()
   t[3] = "three"
   t[1] = "one"
   t[2] = "two"
   t[4] = "four"
-  var seen: seq[int] = @[]
-  for k in t.keys:
-    seen.add k
-  assert seen == @[3, 1, 2, 4]
-  assert $t == """{3: "three", 1: "one", 2: "two", 4: "four"}"""
+  assert t.len == 4
+  assert t.getOrQuit(1) == "one"
+  assert t.getOrQuit(2) == "two"
+  assert t.getOrQuit(3) == "three"
+  assert t.getOrQuit(4) == "four"
 
   t.del(1)
+  assert not t.hasKey(1) and t.len == 3
   t[1] = "ONE"
-  seen = @[]
-  for k in t.keys:
-    seen.add k
-  assert seen == @[3, 4, 2, 1]
+  assert t.getOrQuit(1) == "ONE" and t.len == 4
 
-  t[5] = "five"
-  assert t.len == 5
-  for k in [1, 2, 3, 4, 5]:
+  for k in 5 .. 12:
+    t[k] = $k
+  assert t.len == 12
+  for k in [1, 2, 3, 4, 5, 8, 9, 12]:
     assert t.hasKey(k)
-  assert t.getOrQuit(5) == "five"
+  assert t.getOrQuit(5) == "5"
+  assert t.getOrQuit(1) == "ONE"
 
 block:
   # OrderedTable value semantics.
@@ -481,3 +480,196 @@ block:
       assert t.pop(ClumpKey(value: i), v) and v == i * 2
       assert o.pop(ClumpKey(value: i), v) and v == i * 2
   assert t.len == 0 and o.len == 0
+
+type
+  CollisionKey = object
+    id: int
+
+func hash(x: CollisionKey): Hash = 0
+func `==`(a, b: CollisionKey): bool = a.id == b.id
+
+block:
+  # All-colliding keys across multiple groups, tombstone reuse, and clear.
+  var t = Table[CollisionKey, int]()
+  for i in 0 ..< 28: t[CollisionKey(id: i)] = i * 10
+  for i in 0 ..< 8: t.del(CollisionKey(id: i))
+  assert not t.hasKey(CollisionKey(id: 0))
+  var cleared = t
+  cleared.clear()
+  cleared.clear()
+  assert not cleared.hasKeyOrPut(CollisionKey(id: 27), 270)
+  assert cleared.len == 1 and cleared.getOrQuit(CollisionKey(id: 27)) == 270
+  assert t.hasKeyOrPut(CollisionKey(id: 27), 999)
+  assert t.getOrQuit(CollisionKey(id: 27)) == 270 and t.len == 20
+  for i in 8 ..< 28: assert t.getOrQuit(CollisionKey(id: i)) == i * 10
+  for i in 0 ..< 8: assert not t.hasKeyOrPut(CollisionKey(id: i), i * 10)
+  assert t.len == 28
+  for i in 0 ..< 500:
+    t.del(CollisionKey(id: i))
+    t[CollisionKey(id: i + 28)] = (i + 28) * 10
+  var seen: set[uint8] = {}
+  for k, v in t.pairs:
+    assert k.id >= 500 and k.id < 528 and v == k.id * 10
+    seen.incl uint8(k.id - 500)
+  assert card(seen) == 28 and t.len == 28
+  t.clear()
+  assert t.len == 0 and not t.hasKey(CollisionKey(id: 501))
+  assert not t.hasKeyOrPut(CollisionKey(id: 501), 1)
+
+block:
+  # Copy hooks must accept a moved-from table as source or destination,
+  # including dead slots initialized via `=wasMoved` in uninitialized storage.
+  var t = initTable[int, string]()
+  for i in 0 ..< 3: t[i] = $i
+  `=destroy`(t)
+  `=wasMoved`(t)
+  var dup = `=dup`(t)
+  var dest = initTable[int, string]()
+  dest[2] = "two"
+  `=copy`(dest, t)
+  assert dup.len == 0 and dest.len == 0
+  dup[42] = "answer"
+  assert dup.len == 1 and dup.getOrQuit(42) == "answer"
+  `=copy`(t, dup)
+  assert t.len == 1 and t.getOrQuit(42) == "answer"
+
+  var d = initDeque[Table[int, string]]()
+  d.addLast dup
+  var dCopy = d
+  assert dCopy.len == 1 and dCopy[0].len == 1 and dCopy[0].getOrQuit(42) == "answer"
+
+type
+  RefKey = ref object
+    id: int
+  RefVal = ref object
+    tag: int
+
+func hash(k: RefKey): Hash =
+  if k.id mod 2 == 0: 0'u else: high(uint)
+
+block:
+  # Keys and values without HasDefault must be owned only by live slots.
+  let k0 = RefKey(id: 0)
+  let v0 = RefVal(tag: 10)
+  let v1 = RefVal(tag: 20)
+  var t = initTable[RefKey, RefVal]()
+  t.del(k0)
+  assertRc(k0, 0, "missing del")
+  assert not t.hasKeyOrPut(k0, v0)
+  assertRc(k0, 1, "inserted key")
+  assertRc(v0, 1, "inserted val")
+  assert t.hasKeyOrPut(k0, v1)
+  assertRc(k0, 1, "hit key not duped")
+  assertRc(v0, 1, "hit val kept")
+  assertRc(v1, 0, "hit fallback val not duped")
+  t[k0] = v1
+  assertRc(v0, 0, "overwritten val released")
+  assertRc(v1, 1, "new val owned")
+  for i in 1 .. 100: t[RefKey(id: i)] = RefVal(tag: i)
+  assertRc(k0, 1, "growth key")
+  assertRc(v1, 1, "growth val")
+  var copy = t
+  assertRc(k0, 2, "copy key")
+  assertRc(v1, 2, "copy val")
+  var popped = v0
+  assert t.pop(k0, popped)
+  assert popped.tag == 20
+  assertRc(k0, 1, "popped key released")
+  assertRc(v1, 2, "popped val moved to caller")
+  popped = v0
+  assertRc(v1, 1, "caller dropped popped val")
+  `=copy`(copy, copy)
+  assertRc(k0, 1, "self-copy key")
+  assertRc(v1, 1, "self-copy val")
+  let kOther = RefKey(id: 200)
+  let vOther = RefVal(tag: 200)
+  var dest = initTable[RefKey, RefVal]()
+  dest[kOther] = vOther
+  `=copy`(dest, copy)
+  assertRc(kOther, 0, "dest old key released")
+  assertRc(vOther, 0, "dest old val released")
+  assertRc(k0, 2, "dest copied key")
+  assertRc(v1, 2, "dest copied val")
+  `=copy`(dest, initTable[RefKey, RefVal]())
+  assertRc(k0, 1, "dest cleared key")
+  assertRc(v1, 1, "dest cleared val")
+  copy.clear()
+  assertRc(k0, 0, "cleared key")
+  assertRc(v1, 0, "cleared val")
+
+type
+  RefCase = object
+    case hasText: bool
+    of false: item: RefKey
+    of true: text: string
+
+func hash(x: RefCase): Hash =
+  case x.hasText
+  of false: hash(x.item)
+  of true: hash(x.text)
+
+func `==`(a, b: RefCase): bool =
+  if a.hasText != b.hasText: return false
+  case a.hasText
+  of false: a.item == b.item
+  of true: a.text == b.text
+
+block:
+  # Case objects without HasDefault as both keys and values.
+  let k1 = RefKey(id: 1)
+  let k2 = RefKey(id: 2)
+  let v1 = RefKey(id: 10)
+  let v2 = RefKey(id: 20)
+  var t = initTable[RefCase, RefCase]()
+  t[RefCase(hasText: false, item: k1)] = RefCase(hasText: false, item: v1)
+  for i in 0 ..< 40:
+    t[RefCase(hasText: true, text: "k-" & $i)] = RefCase(hasText: true, text: "v-" & $i)
+  assertRc(k1, 1, "case key grown")
+  assertRc(v1, 1, "case val grown")
+  var copy = t
+  assertRc(k1, 2, "case key dup")
+  assertRc(v1, 2, "case val dup")
+  var dest = initTable[RefCase, RefCase]()
+  dest[RefCase(hasText: false, item: k2)] = RefCase(hasText: false, item: v2)
+  `=copy`(dest, t)
+  assertRc(k2, 0, "case dest old key released")
+  assertRc(v2, 0, "case dest old val released")
+  assertRc(k1, 3, "case dest copied key")
+  assertRc(v1, 3, "case dest copied val")
+  block:
+    assert dest.hasKey(RefCase(hasText: false, item: k1))
+    assert not dest.hasKey(RefCase(hasText: false, item: k2))
+    t.del(RefCase(hasText: false, item: k1))
+  assertRc(k1, 2, "case key deleted")
+  assertRc(v1, 2, "case val deleted")
+  copy.clear()
+  dest.clear()
+  assertRc(k1, 0, "case key cleared")
+  assertRc(v1, 0, "case val cleared")
+
+type
+  MoveOnly = object
+    id: int
+
+func `=copy`(dest: var MoveOnly; src: MoveOnly) {.error.}
+func `=dup`(src: MoveOnly): MoveOnly {.error.}
+func hash(x: MoveOnly): Hash = hash(x.id)
+func `==`(a, b: MoveOnly): bool = a.id == b.id
+
+proc testMoveOnlyTable() =
+  var t = initTable[MoveOnly, MoveOnly]()
+  for i in 0 ..< 25:
+    t[MoveOnly(id: i)] = MoveOnly(id: i * 10)
+  assert t.len == 25
+  assert t.getOrQuit(MoveOnly(id: 7)).id == 70
+  t.mgetOrPut(MoveOnly(id: 7), MoveOnly(id: 999)).id = 77
+  assert t.getOrQuit(MoveOnly(id: 7)).id == 77
+  var outVal = MoveOnly(id: -1)
+  assert t.pop(MoveOnly(id: 7), outVal) and outVal.id == 77
+  assert not t.hasKey(MoveOnly(id: 7)) and t.len == 24
+  t.del(MoveOnly(id: 0))
+  assert not t.hasKey(MoveOnly(id: 0)) and t.len == 23
+  var t2 = ensureMove t
+  assert t2.len == 23 and t2.getOrQuit(MoveOnly(id: 24)).id == 240
+
+testMoveOnlyTable()
