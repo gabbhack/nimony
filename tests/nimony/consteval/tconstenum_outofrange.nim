@@ -31,6 +31,14 @@ type
     weA = 0
     weB = 0x80000000'u32
 
+  SmallNeg {.size: 1.} = enum
+    snA = -2
+    snB = -1
+
+  SmallNegGap {.size: 1.} = enum
+    sngA = -2
+    sngB = 0
+
   Kind = enum
     kA = 1
     kB = 2
@@ -146,3 +154,43 @@ const distDirect = cast[DistColor](0)
 assert ord(Color(distVia)) == 0
 assert ord(Color(distDirect)) == 0
 assert ord(Color(distVia)) == ord(Color(distDirect))
+
+# 12. Narrow signed-backed enum cast through `pointer` keeps operand bit width.
+const ptrSmallDecl = cast[uint](cast[pointer](cast[SmallNeg](255'u8)))
+const ptrSmallOor = cast[uint](cast[pointer](cast[SmallNegGap](255'u8)))
+assert ptrSmallDecl == 255'u
+assert ptrSmallOor == 255'u
+
+# 13. `range[Red..Blue]` direct `cast`, top-level `exprexec`, `block:`, and `Deque`.
+func makeSub(): SubColor = cast[SubColor](0)
+const subSingle = makeSub()
+const subBlock = block: [cast[SubColor](0), Blue]
+const subDirectOor = cast[SubColor](0)
+const subDirectOk = cast[SubColor](2)
+
+func makeSubDeque(): Deque[SubColor] =
+  result = initDeque[SubColor](4)
+  result.addFirst(Green)
+  result.addFirst(Blue)
+const subDeq = makeSubDeque()
+
+assert ord(subSingle) == 0
+assert ord(subBlock[0]) == 0 and subBlock[1] == Blue
+assert ord(subDirectOor) == 0
+assert subDirectOk == Green
+assert subDeq.len == 2 and subDeq[0] == Blue and subDeq[1] == Green
+
+# 14. Unreachable checked enum conversion stays allowed in runtime and `block:`.
+proc runtimeUnreachable(): Color =
+  if false: Color(0) else: Red
+const ctUnreachable = block:
+  if false: Color(0) else: Red
+const ctValidVar = block:
+  var k = 2
+  Color(k)
+func makeValidColor(n: int): Color = Color(n)
+const ctValidFunc = makeValidColor(3)
+assert runtimeUnreachable() == Red
+assert ctUnreachable == Red
+assert ctValidVar == Green
+assert ctValidFunc == Blue

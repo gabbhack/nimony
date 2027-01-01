@@ -89,6 +89,30 @@ proc getFalseValue(c: var EvalContext): Cursor =
     c.falseValue = cursorAt(buf, 0)
   result = c.falseValue
 
+proc unwrapEnumCastTarget(t: Cursor): Cursor =
+  ## Unwraps type aliases, `distinct`, and `range` wrappers around a type,
+  ## returning the underlying enum type symbol when `t` names an enum.
+  result = skipModifier(t)
+  var guard = 0
+  while guard < 16:
+    if result.isSymbol:
+      let res = tryLoadSym(result.symId)
+      if res.status == LacksNothing and res.decl.symKind == TypeY:
+        let body = asTypeDecl(res.decl).body
+        if body.typeKind in {DistinctT, RangetypeT}:
+          result = skipModifier(body.childCursor)
+          inc guard
+          continue
+        elif body.isSymbol:
+          result = skipModifier(body)
+          inc guard
+          continue
+    elif result.typeKind in {DistinctT, RangetypeT}:
+      result = skipModifier(result.childCursor)
+      inc guard
+      continue
+    break
+
 proc getConstOrdinalValue*(val: Cursor): xint =
   case val.kind
   of CharLit:
@@ -110,8 +134,7 @@ proc getConstOrdinalValue*(val: Cursor): xint =
     of CastX:
       var target = val
       inc target # past cast tag
-      var isDistinct = false
-      if skipDistinct(target, isDistinct).typeKind in {EnumT, HoleyEnumT, AnumT}:
+      if toTypeImpl(unwrapEnumCastTarget(target)).typeKind in {EnumT, HoleyEnumT, AnumT}:
         skip target # past target type
         result = getConstOrdinalValue(target)
       else:
@@ -1035,12 +1058,11 @@ proc evalCast(c: var EvalContext; typ, val, opnd, nOrig: Cursor): Cursor =
   var val = val
   if val.exprKind == CastX:
     var srcTarget = val.childCursor
-    var srcIsDistinct = false
-    if skipDistinct(srcTarget, srcIsDistinct).typeKind in {EnumT, HoleyEnumT, AnumT}:
+    if toTypeImpl(unwrapEnumCastTarget(srcTarget)).typeKind in {EnumT, HoleyEnumT, AnumT}:
       skip srcTarget
       val = srcTarget
   var targetType = toTypeImpl(typ)
-  while targetType.typeKind == DistinctT:
+  while targetType.typeKind in {DistinctT, RangetypeT}:
     targetType = toTypeImpl(targetType.childCursor)
   let dtk = targetType.typeKind
   if dtk == FloatT:
@@ -1167,11 +1189,20 @@ proc evalCast(c: var EvalContext; typ, val, opnd, nOrig: Cursor): Cursor =
       result = nOrig
     elif dtk in {PointerT, PtrT} and (val.isIntLit or val.kind == UIntLit):
       # `cast[ptr U](32512)`: an address given as a number, kept as a cast
-      # of the folded number
+      # of the folded number, masked to the operand's width when narrower than
+      # a pointer so e.g. 8-bit signed enums zero-extend like codegen does.
+      var addrVal = val
+      let srcBits = operandBits(c, opnd)
+      if srcBits > 0 and srcBits < c.bits:
+        let masked = mask(getConstOrdinalValue(val), srcBits)
+        var err = false
+        let u = asUnsigned(masked, err)
+        if not err:
+          addrVal = uintValue(c, u, nOrig.info)
       var buf = createTokenBuf(4)
       buf.addParLe(CastX, nOrig.info)
       buf.addSubtree typ
-      buf.addSubtree val
+      buf.addSubtree addrVal
       buf.addParRi()
       result = cursorAt(buf, 0)
     else:
@@ -1207,9 +1238,11 @@ proc eval*(c: var EvalContext; n: var Cursor): Cursor =
   of NeginfX: result = floatValue(c, -Inf, result.info)
   of NanX: result = floatValue(c, NaN, result.info)
   else:
-    if (result.kind == Symbol and not c.keepEnumFields) or result.exprKind in {ConvX, HconvX}:
-      # a sub-compile spells an enum value as its field, and a value of a
-      # range or distinct type as a conversion
+    if (result.kind == Symbol and not c.keepEnumFields) or
+        result.exprKind in {ConvX, HconvX} or
+        (result.exprKind == CastX and toTypeImpl(result.childCursor).typeKind == RangetypeT):
+      # a sub-compile spells an enum value as its field, a distinct value as
+      # a conversion, and a range value as a cast
       var value = result
       result = evalImpl(c, value)
 
@@ -1974,11 +2007,19 @@ proc annotateConstantType*(buf: var TokenBuf; typ, n: Cursor) =
   if typ.typeKind == RangetypeT:
     # a range constant is spelled as a literal of the range's base type
     # (case labels need a literal); a value computed by compile-time
-    # execution arrives as a `conv` to the range
+    # execution arrives as a `conv` or `cast` to the range
     var val = n
     if n.isTagLit and n.exprKind in {ConvX, HconvX}:
       inc val
       skip val # type
+    elif n.isTagLit and n.exprKind == CastX:
+      var castTarget = n.childCursor
+      if toTypeImpl(castTarget).typeKind == RangetypeT:
+        var inner = castTarget
+        skip inner
+        if inner.kind notin {IntLit, UIntLit, CharLit} or
+            toTypeImpl(typ.childCursor).typeKind notin {EnumT, HoleyEnumT, AnumT}:
+          val = inner
     annotateConstantType(buf, typ.childCursor, val)
     while opened > 0:
       buf.addParRi()
@@ -2105,8 +2146,7 @@ proc annotateConstantType*(buf: var TokenBuf; typ, n: Cursor) =
         inc slot
         var val = slot
         skip val
-        var castIsDistinct = false
-        let castBase = distinctBase(slot, castIsDistinct)
+        let castBase = unwrapEnumCastTarget(slot)
         if not cursorIsNil(symType) and castBase.isSymbol and
             pool.symSameEntity(castBase.symId, symType.symId):
           var baseType = typ
@@ -2123,7 +2163,7 @@ proc annotateConstantType*(buf: var TokenBuf; typ, n: Cursor) =
           else:
             buf.addParRi()
         else:
-          annotateOrdinal(buf, typ, val, err)
+          err = true
       else: err = true
     of NanX, InfX, NeginfX:
       if typ.typeKind == FloatT:

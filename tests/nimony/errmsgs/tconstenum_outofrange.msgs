@@ -1,10 +1,38 @@
-tests/nimony/errmsgs/tconstenum_outofrange.nim(15, 12) Error: expected constant integer value but got: cast[pointer not nil](1)
-tests/nimony/errmsgs/tconstenum_outofrange.nim(18, 37) Error: cannot evaluate expression at compile time: cast[pointer not nil](-1) == cast[pointer not nil](18446744073709551615'u64)
-tests/nimony/errmsgs/tconstenum_outofrange.nim(19, 24) Error: value out of range: 0
-tests/nimony/errmsgs/tconstenum_outofrange.nim(20, 18) Error: cannot evaluate expression at compile time: block: Color(value out of range: 0)
+tests/nimony/errmsgs/tconstenum_outofrange.nim(19, 12) Error: expected constant integer value but got: cast[pointer not nil](1)
+tests/nimony/errmsgs/tconstenum_outofrange.nim(27, 37) Error: cannot evaluate expression at compile time: cast[pointer not nil](-1) == cast[pointer not nil](18446744073709551615'u64)
+tests/nimony/errmsgs/tconstenum_outofrange.nim(28, 24) Error: value out of range: Color(0)
+tests/nimony/errmsgs/tconstenum_outofrange.nim(29, 28) Error: value out of range: Color(sizeof(uint32))
+tests/nimony/errmsgs/tconstenum_outofrange.nim(30, 28) Error: value out of range: Color(zeroVal())
+tests/nimony/errmsgs/tconstenum_outofrange.nim(31, 18) Error: cannot evaluate expression at compile time: block: Color(0)
 
-value out of range: 0
-tests/nimony/errmsgs/tconstenum_outofrange.nim(21, 21) Error: cannot evaluate expression at compile time: block: Color(value out of range: zeroConst)
+value out of range
+tests/nimony/errmsgs/tconstenum_outofrange.nim(32, 21) Error: cannot evaluate expression at compile time: block: Color(zeroConst)
 
-value out of range: zeroConst
-tests/nimony/errmsgs/tconstenum_outofrange.nim(22, 26) Error: value out of range: cast[Color](0)
+value out of range
+tests/nimony/errmsgs/tconstenum_outofrange.nim(33, 22) Error: cannot evaluate expression at compile time: block: Color(sizeof(uint32))
+
+value out of range
+tests/nimony/errmsgs/tconstenum_outofrange.nim(34, 22) Error: cannot evaluate expression at compile time: block: Color(zeroVal())
+
+value out of range
+tests/nimony/errmsgs/tconstenum_outofrange.nim(35, 26) Error: cannot evaluate expression at compile time: makeColor(0)
+
+value out of range
+tests/nimony/errmsgs/tconstenum_outofrange.nim(36, 16) Error: cannot evaluate expression at compile time: block: (var k: int64 = 0; Color(k))
+
+value out of range
+tests/nimony/errmsgs/tconstenum_outofrange.nim(39, 18) Error: cannot evaluate expression at compile time: block: Color(0.0)
+
+value out of range
+tests/nimony/errmsgs/tconstenum_outofrange.nim(40, 18) Error: cannot evaluate expression at compile time: block: Color(257)
+
+value out of range
+tests/nimony/errmsgs/tconstenum_outofrange.nim(41, 26) Error: value out of range: Kind(cast[Color](0))
+tests/nimony/errmsgs/tconstenum_outofrange.nim(42, 34) Error: Type mismatch at [position]
+code()
+[1] ptrConst does not match constraint ZeroBased (declared in tests/nimony/errmsgs/tconstenum_outofrange.nim(23, 1))
+tests/nimony/errmsgs/tconstenum_outofrange.nim(43, 48) Error: Type mismatch at [position]
+code()
+[1] (cast
+ (pointer
+  (notnil))1) does not match constraint ZeroBased (declared in tests/nimony/errmsgs/tconstenum_outofrange.nim(23, 1))
