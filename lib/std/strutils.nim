@@ -60,8 +60,16 @@ const
 
 func spaces*(n: int): string =
   ## Returns a string with `n` space characters.
-  result = newString(n)
-  for i in 0 ..< result.len: result[i] = ' '
+  if n <= 0: return ""
+  result = ""
+  let dp = beginStore(result, n)
+  if dp != nil:
+    {.cast(noSideEffect).}:
+      var i = 0
+      while i < n:
+        dp[i] = ' '
+        inc i
+    endStore(result)
 
 func align*(s: string; count: Natural; padding = ' '): string =
   ## Aligns a string `s` with `padding`, so that it is of length `count`.
@@ -124,13 +132,37 @@ func center*(s: string; width: int; fillChar: char = ' '): string =
 
 func repeat*(c: char; n: int): string =
   ## Returns a string made of `c` repeated `n` times.
-  result = newString(n)
-  for i in 0 ..< result.len: result[i] = c
+  if n <= 0: return ""
+  result = ""
+  let dp = beginStore(result, n)
+  if dp != nil:
+    {.cast(noSideEffect).}:
+      var i = 0
+      while i < n:
+        dp[i] = c
+        inc i
+    endStore(result)
 
 func repeat*(s: string; n: int): string =
   ## Returns `s` repeated `n` times.
+  let sLen = s.len
+  if n <= 0 or sLen == 0: return ""
+  if n == 1: return s
+  if sLen == 1: return repeat(s[0], n)
   result = ""
-  for i in 0 ..< n: result.add s
+  if n > MaxContainerLen div sLen:
+    discard beginStore(result, MaxContainerLen + 1)
+    return
+  let totalLen = sLen * n
+  let dp = beginStore(result, totalLen)
+  if dp != nil:
+    copyMem(dp, readRawData(s), sLen)
+    var filled = sLen
+    while filled < totalLen:
+      let chunk = min(filled, totalLen - filled)
+      copyMem(cast[pointer](cast[uint](dp) + uint(filled)), dp, chunk)
+      inc filled, chunk
+    endStore(result)
 
 func isAlphaAscii*(c: char): bool {.inline.} =
   ## Checks whether or not character `c` is alphabetical.
@@ -472,10 +504,37 @@ func join*(a: openArray[string]; sep: string = ""): string =
   runnableExamples:
     doAssert join(["A", "B", "Conclusion"], " -> ") == "A -> B -> Conclusion"
     doAssert join(["ab", "cd"]) == "abcd"
-  result = ""
+  if a.len == 0: return ""
+  if a.len == 1: return a[0]
+  var totalLen = 0
+  let sepLen = sep.len
   for i in 0 ..< a.len:
-    if i > 0: result.add sep
-    result.add a[i]
+    let partLen = a[i].len
+    if partLen > MaxContainerLen - totalLen:
+      totalLen = MaxContainerLen + 1
+      break
+    inc totalLen, partLen
+  if sepLen > 0 and totalLen <= MaxContainerLen:
+    let sepCount = a.len - 1
+    if sepCount > (MaxContainerLen - totalLen) div sepLen:
+      totalLen = MaxContainerLen + 1
+    else:
+      inc totalLen, sepCount * sepLen
+  if totalLen == 0: return ""
+  result = ""
+  let dp = beginStore(result, totalLen)
+  if dp != nil:
+    let sepPtr = if sepLen > 0: readRawData(sep) else: nil
+    var pos = 0
+    for i in 0 ..< a.len:
+      if i > 0 and sepLen > 0:
+        copyMem(cast[pointer](cast[uint](dp) + uint(pos)), sepPtr, sepLen)
+        inc pos, sepLen
+      let partLen = a[i].len
+      if partLen > 0:
+        copyMem(cast[pointer](cast[uint](dp) + uint(pos)), readRawData(a[i]), partLen)
+        inc pos, partLen
+    endStore(result)
 
 func delete*(s: var string, slice: Slice[int]) =
   ## Deletes the items `s[slice]`.
@@ -492,20 +551,23 @@ func delete*(s: var string, slice: Slice[int]) =
     a.delete(1..0) # empty slice
     assert a == "ad"
   #when compileOption("boundChecks"):
-  if slice.a < s.len and slice.a >= 0 and slice.b < s.len:
+  let n = s.len
+  if slice.a < n and slice.a >= 0 and slice.b < n:
     discard
   else:
     # `return` here better than assert because it's no side effect
     return
   if slice.b >= slice.a:
-    var i = slice.a
-    # if j < s.len: moveMem(addr s[i], addr s[j], s.len - j) # pending benchmark
-    for j in slice.b + 1 ..< s.len:
-      # `i` starts at `slice.a <= slice.b < j` and both advance together
-      {.assume: i < j.}
-      s[i] = s[j]
-      inc i
-    shrink(s, i)
+    let tailStart = slice.b + 1
+    let tailLen = n - tailStart
+    let newLen = slice.a + tailLen
+    if tailLen > 0:
+      let p = beginStore(s, n)
+      if p == nil: return
+      moveMem(cast[pointer](cast[uint](p) + uint(slice.a)),
+              cast[pointer](cast[uint](p) + uint(tailStart)), tailLen)
+      endStore(s)
+    shrink(s, newLen)
 
 func continuesWith*(s, prefix: string; start: int): bool =
   ## Returns true if `s` continues with `prefix` at position `start`.
@@ -586,9 +648,27 @@ func toLowerAscii*(s: string): string =
   ## * `normalize func<#normalize,string>`_
   runnableExamples:
     assert toLowerAscii("FooBar!") == "foobar!"
-  result = s
-  for i in 0 ..< result.len:
-    result[i] = toLowerAscii(result[i])
+  let n = s.len
+  if n == 0: return ""
+  let sp = readRawData(s)
+  var first = 0
+  while first < n:
+    let c = sp[first]
+    if c >= 'A' and c <= 'Z': break
+    inc first
+  if first == n:
+    return s
+  result = ""
+  let dp = beginStore(result, n)
+  if dp != nil:
+    if first > 0:
+      copyMem(dp, sp, first)
+    {.cast(noSideEffect).}:
+      var i = first
+      while i < n:
+        dp[i] = toLowerAscii(sp[i])
+        inc i
+    endStore(result)
 
 func toUpperAscii*(c: char): char {.inline.} =
   ## Converts character `c` into upper case.
@@ -618,9 +698,27 @@ func toUpperAscii*(s: string): string =
   ## * `capitalizeAscii func<#capitalizeAscii,string>`_
   runnableExamples:
     assert toUpperAscii("FooBar!") == "FOOBAR!"
-  result = s
-  for i in 0 ..< result.len:
-    result[i] = toUpperAscii(result[i])
+  let n = s.len
+  if n == 0: return ""
+  let sp = readRawData(s)
+  var first = 0
+  while first < n:
+    let c = sp[first]
+    if c >= 'a' and c <= 'z': break
+    inc first
+  if first == n:
+    return s
+  result = ""
+  let dp = beginStore(result, n)
+  if dp != nil:
+    if first > 0:
+      copyMem(dp, sp, first)
+    {.cast(noSideEffect).}:
+      var i = first
+      while i < n:
+        dp[i] = toUpperAscii(sp[i])
+        inc i
+    endStore(result)
 
 func capitalizeAscii*(s: string): string {.inline.} =
   ## Converts the first character of string `s` into upper case.
@@ -1071,15 +1169,32 @@ func multiReplace*(s: openArray[char]; replacements: openArray[(set[char], char)
     # Sanitize a filename with Windows-incompatible characters
     const file = "a/file:with?invalid*chars.txt"
     assert file.multiReplace(WinSanitationRules) == "a-file-with_invalid_chars.txt"
-  result = newStringOfCap(s.len)
-  for i in 0..<s.len:
-    var nextChar = s[i]
-    # Workaround https://github.com/nim-lang/nimony/issues/1451
-    for repl in replacements.items:
-      if nextChar in repl[0]:
-        nextChar = repl[1]
-        break
-    result.add nextChar
+  let n = s.len
+  if n == 0: return ""
+  result = ""
+  if replacements.len == 0:
+    let dp = beginStore(result, n)
+    if dp != nil:
+      copyMem(dp, addr s[0], n)
+      endStore(result)
+    return
+  var lut {.noinit.}: array[char, char]
+  for i in 0 .. 255:
+    let c = char(i)
+    lut[c] = c
+  for rIdx in countdown(replacements.len - 1, 0):
+    let charset = replacements[rIdx][0]
+    let by = replacements[rIdx][1]
+    for i in 0 .. 255:
+      let c = char(i)
+      if c in charset:
+        lut[c] = by
+  let dp = beginStore(result, n)
+  if dp != nil:
+    {.cast(noSideEffect).}:
+      for i in 0 ..< n:
+        dp[i] = lut[s[i]]
+    endStore(result)
 
 const HexChars = "0123456789ABCDEF"
 

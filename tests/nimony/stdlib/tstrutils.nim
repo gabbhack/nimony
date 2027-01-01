@@ -1178,3 +1178,142 @@ block: # parseInt
   when sizeof(int) == 4:
     assert intFails("4294967298")                 # 2 if it were truncated
     assert intFails("-2147483649")
+
+block: # spaces and repeat edge cases (SSO, heap, n <= 0, COW)
+  assert spaces(-5) == ""
+  assert spaces(0) == ""
+  assert spaces(1) == " "
+  assert spaces(7) == "       "
+  assert spaces(14) == "              "
+  assert spaces(15) == "               "
+  assert spaces(64).len == 64 and spaces(64)[0] == ' ' and spaces(64)[63] == ' '
+
+  assert repeat('x', -3) == ""
+  assert repeat('x', 0) == ""
+  assert repeat('x', 1) == "x"
+  assert repeat('x', 7) == "xxxxxxx"
+  assert repeat('x', 14) == "xxxxxxxxxxxxxx"
+  assert repeat('x', 15) == "xxxxxxxxxxxxxxx"
+  assert repeat('x', 100).len == 100 and repeat('x', 100)[99] == 'x'
+
+  assert repeat("abc", -2) == ""
+  assert repeat("abc", 0) == ""
+  assert repeat("", 10) == ""
+  assert repeat("a", 16) == "aaaaaaaaaaaaaaaa"
+  assert repeat("ab", 1) == "ab"
+  assert repeat("ab", 7) == "ababababababab"
+  assert repeat("ab", 8) == "abababababababab"
+  assert repeat("abc", 17) == "abcabcabcabcabcabcabcabcabcabcabcabcabcabcabcabcabc"
+  let base = "0123456789ABCDEFGH"
+  var rep1 = repeat(base, 1)
+  assert rep1 == base
+  rep1[0] = 'Z'
+  assert base[0] == '0' # COW independence
+
+block: # join edge cases (COW, empty elements, heap)
+  let single = "0123456789ABCDEFGH"
+  var j1 = join([single], ",")
+  assert j1 == single
+  j1[0] = 'X'
+  assert single[0] == '0'
+  assert join(["", "", ""]) == ""
+  assert join(["", "", ""], "-") == "--"
+  assert join(["01234567", "89ABCDEF", "GHIJKLMN"], "::") == "01234567::89ABCDEF::GHIJKLMN"
+
+block: # toLowerAscii / toUpperAscii SSO, heap, no-op COW
+  assert toLowerAscii("") == ""
+  assert toUpperAscii("") == ""
+  let lowerHeap = "abcdefghijklmnopqrstuvwxyz0123456789"
+  var lc = toLowerAscii(lowerHeap)
+  assert lc == lowerHeap
+  lc[0] = 'Z'
+  assert lowerHeap[0] == 'a'
+  assert toLowerAscii("abcdefgH") == "abcdefgh"
+  assert toLowerAscii("0123456789abcdefZ") == "0123456789abcdefz"
+  assert toLowerAscii("A0123456789abcdef") == "a0123456789abcdef"
+
+  let upperHeap = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+  var uc = toUpperAscii(upperHeap)
+  assert uc == upperHeap
+  uc[0] = 'z'
+  assert upperHeap[0] == 'A'
+  assert toUpperAscii("ABCDEFGh") == "ABCDEFGH"
+  assert toUpperAscii("0123456789ABCDEFz") == "0123456789ABCDEFZ"
+  assert toUpperAscii("a0123456789ABCDEF") == "A0123456789ABCDEF"
+
+block: # delete bounds, empty slice, COW sharing, SSO <-> heap
+  let orig = "0123456789ABCDEFGHIJ"
+  var copy1 = orig
+  copy1.delete(2..5)
+  assert copy1 == "016789ABCDEFGHIJ"
+  assert orig == "0123456789ABCDEFGHIJ" # COW safe
+  copy1.delete(10..15) # suffix delete
+  assert copy1 == "016789ABCD"
+  copy1.delete(5..2) # empty slice
+  assert copy1 == "016789ABCD"
+  copy1.delete(-1..2) # out of bounds
+  assert copy1 == "016789ABCD"
+  copy1.delete(0..100) # out of bounds
+  assert copy1 == "016789ABCD"
+  copy1.delete(100..105) # out of bounds
+  assert copy1 == "016789ABCD"
+  var emptyStr = ""
+  emptyStr.delete(0..0)
+  assert emptyStr == ""
+
+block: # multiReplace char LUT precedence & high bytes & empty rules
+  let overlapping = [
+    ({'a', 'b'}, '1'),
+    ({'a', 'c'}, '2'),
+    ({'a', 'b', 'c', 'd'}, '3'),
+  ]
+  assert multiReplace("abcd", overlapping) == "1123"
+  assert multiReplace("0123456789abcdABCD", overlapping) == "01234567891123ABCD"
+  let emptyRules: array[0, (set[char], char)] = []
+  assert multiReplace("hello world 0123456789", emptyRules) == "hello world 0123456789"
+  assert multiReplace("\x80\xFE\xFFa", [({'\x80'..'\xFF'}, '?')]) == "???a"
+
+func ctfeDeleteCheck(): (string, string, string) =
+  var s1 = "abcdef"
+  s1.delete(1..3)
+  var s2 = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+  s2.delete(10..35)
+  var s3 = "the quick brown fox jumps over the lazy dog and runs away fast"
+  s3.delete(0..3)
+  result = (s1, s2, s3)
+
+const
+  CtfeSsoMixed = "Hello, World!"
+  CtfeLongLower = "the quick brown fox jumps over the lazy dog and runs away fast"
+  CtfeLongMixed = "The Quick Brown Fox Jumps Over The Lazy Dog And Runs Away Fast"
+  CtfeSpacesSso = spaces(10)
+  CtfeSpacesLong = spaces(48)
+  CtfeRepCharSso = repeat('a', 12)
+  CtfeRepCharLong = repeat('z', 48)
+  CtfeRepStrSso = repeat("ab", 6)
+  CtfeRepStrLong = repeat("abc123", 10)
+  CtfeJoinSso = join(["a", "bb", "ccc"], "-")
+  CtfeJoinLong = join(["alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta", "theta"], " :: ")
+  CtfeLowerNoop = toLowerAscii(CtfeLongLower)
+  CtfeLowerMod = toLowerAscii(CtfeLongMixed)
+  CtfeUpperSso = toUpperAscii(CtfeSsoMixed)
+  CtfeUpperLong = toUpperAscii(CtfeLongMixed)
+  CtfeMultiSet = multiReplace("a/file:with?invalid*chars/and/very/long/path:ok.txt",
+    [({'/', ':'}, '-'), ({'?', '*'}, '_')])
+  CtfeDel = ctfeDeleteCheck()
+
+when CtfeSpacesSso.len == 10 and CtfeSpacesLong.len == 48 and
+     CtfeRepCharSso == "aaaaaaaaaaaa" and CtfeRepCharLong.len == 48 and
+     CtfeRepStrSso == "abababababab" and CtfeRepStrLong.len == 60 and
+     CtfeJoinSso == "a-bb-ccc" and CtfeJoinLong.len == 66 and
+     CtfeLowerNoop == CtfeLongLower and CtfeLowerMod == CtfeLongLower and
+     CtfeUpperSso == "HELLO, WORLD!" and CtfeUpperLong.len == 62 and
+     CtfeMultiSet == "a-file-with_invalid_chars-and-very-long-path-ok.txt" and
+     CtfeDel[0] == "aef" and CtfeDel[1] == "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ" and
+     CtfeDel[2] == "quick brown fox jumps over the lazy dog and runs away fast":
+  const CtfeStrutilsBulkOk = true
+else:
+  const CtfeStrutilsBulkOk = false
+
+block: # CTFE regression check
+  assert CtfeStrutilsBulkOk
