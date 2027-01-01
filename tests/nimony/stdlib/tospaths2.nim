@@ -94,3 +94,48 @@ when not defined(windows):
     assert changeFileExt("/path/file.txt", ".md") == "/path/file.md"
     assert addFileExt("file", ".txt") == "file.txt"
     assert addFileExt("file.txt", ".md") == "file.txt"
+
+  # Test joinPath SSO/heap boundaries and isRelativeTo / relativePath edge cases
+  block:
+    assert joinPath("123456", "7") == "123456/7" # len 8 (medium boundary)
+    assert joinPath("1234567890123", "4") == "1234567890123/4" # len 15 (heap boundary)
+    assert joinPath("/usr/local/share/nimony", "lib/std/strutils.nim") ==
+      "/usr/local/share/nimony/lib/std/strutils.nim"
+    try:
+      assert isRelativeTo("./foo//bar", "foo")
+      assert isRelativeTo("foo/bar", ".")
+      assert isRelativeTo("foo/bar", "./")
+      assert isRelativeTo("foo/bar", "a/..")
+      assert isRelativeTo("foo/bar", "")
+      assert isRelativeTo(".", ".")
+      assert isRelativeTo("./", "./")
+      assert isRelativeTo("/foo/bar.nim", "/foo/bar.nim")
+      assert isRelativeTo("/foo/bar/baz.nim", "/foo")
+      assert not isRelativeTo("foo/bar.nims", "foo/bar.nim")
+      assert not isRelativeTo("", "")
+      assert not isRelativeTo("", ".")
+      assert not isRelativeTo("", "/foo")
+      assert not isRelativeTo("..", ".")
+      assert not isRelativeTo("/a", "/a/b")
+      assert relativePath("/a/b/c/d/e/f.nim", "/a/b/x/y", '/') == "../../c/d/e/f.nim"
+    except:
+      assert false
+
+  const
+    CtfeJoinPathSso = joinPath("usr/", "/lib")
+    CtfeJoinPathLong = joinPath("/home/user/workspace/project/src/module", "../tests/subdir/test_case.nim")
+    CtfeRelPathLong = relativePath("/home/user/workspace/project/src/module/file.nim",
+                                   "/home/user/workspace/project/tests/unit", '/')
+    CtfeIsRelTrue = isRelativeTo("/home/user/workspace/project/src/file.nim", "/home/user/workspace/project")
+    CtfeIsRelEmpty = isRelativeTo("", "/home/user")
+
+  when CtfeJoinPathSso == "usr/lib" and
+       CtfeJoinPathLong == "/home/user/workspace/project/src/tests/subdir/test_case.nim" and
+       CtfeRelPathLong == "../../src/module/file.nim" and
+       CtfeIsRelTrue and not CtfeIsRelEmpty:
+    const CtfeOspaths2Ok = true
+  else:
+    const CtfeOspaths2Ok = false
+
+  block: # CTFE regression check
+    assert CtfeOspaths2Ok

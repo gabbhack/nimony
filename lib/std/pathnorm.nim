@@ -116,13 +116,13 @@ func addNormalizePath*(x: string; result: var string; state: var int;
       else:
         if result.len > 0 and result[result.len - 1] notin {DirSep, AltSep}:
           result.add dirSep
-        result.add substr(x, b[0], b[1])
+        result.add toOpenArray(x, b[0], b[1])
     elif isDot(x, b):
       discard "discard the dot"
     elif b[1] >= b[0]:
       if result.len > 0 and result[result.len - 1] notin {DirSep, AltSep}:
         result.add dirSep
-      result.add substr(x, b[0], b[1])
+      result.add toOpenArray(x, b[0], b[1])
       inc state, 2
   if result == "" and x != "": result = "."
 
