@@ -103,6 +103,15 @@ func getConstOrdinalValue*(val: Cursor): xint =
       result = createXint(0'i64)
     of TrueX:
       result = createXint(1'i64)
+    of SufX:
+      var inner = val
+      inc inner
+      result = getConstOrdinalValue(inner)
+    of CastX:
+      var inner = val
+      inc inner # past cast tag
+      skip inner # past target type
+      result = getConstOrdinalValue(inner)
     else:
       result = createNaN()
   else:
@@ -1019,12 +1028,12 @@ proc evalCast(c: var EvalContext; typ, val, opnd, nOrig: Cursor): Cursor =
           result = intValue(c, cast[int64](bits), nOrig.info)
     else:
       var x = getConstOrdinalValue(val)
-      let isAddress = val.exprKind == CastX
-      if isAddress:
-        # a pointer constant `cast[ptr U](n)`: the address `n`, pointer-wide
-        var address = val.childCursor
-        skip address # pointer type
-        x = getConstOrdinalValue(address)
+      var isAddress = false
+      if val.exprKind == CastX:
+        var castTarget = val.childCursor
+        if toTypeImpl(castTarget).typeKind in {PtrT, PointerT}:
+          # a pointer constant `cast[ptr U](n)`: the address `n`, pointer-wide
+          isAddress = true
       if isNaN(x):
         cannotEval nOrig
       else:
@@ -1068,11 +1077,39 @@ proc evalCast(c: var EvalContext; typ, val, opnd, nOrig: Cursor): Cursor =
     else:
       result = boolValue(c, x != zero())
   elif dtk in {EnumT, HoleyEnumT, AnumT}:
-    let x = getConstOrdinalValue(val)
+    # Reinterpret bits as the enum's underlying integer type first (just like
+    # CharT above does for uint8), then keep an out-of-range value wrapped in
+    # `CastX` so `annotateConstantType` can emit a typed enum cast while
+    # in-range casts still fold to their enum member symbol.
+    var baseType = targetType
+    inc baseType
+    let raw = evalCast(c, baseType, val, opnd, nOrig)
+    let x = getConstOrdinalValue(raw)
     if isNaN(x):
-      cannotEval nOrig
+      result = raw
     else:
-      result = val
+      var found = false
+      var fields = targetType
+      fields.peekInto:
+        skip fields, SkipType
+        if dtk == AnumT:
+          skip fields, AnyType
+        while fields.hasMore:
+          let field = takeLocal(fields, SkipFinalParRi)
+          var fval = field.val
+          inc fval # skip tuple tag
+          if x == getConstOrdinalValue(fval):
+            found = true
+            break
+      if found:
+        result = raw
+      else:
+        var buf = createTokenBuf(4)
+        buf.addParLe(CastX, nOrig.info)
+        buf.addSubtree typ
+        buf.addSubtree raw
+        buf.addParRi()
+        result = cursorAt(buf, 0)
   elif dtk in {PointerT, PtrT, RefT, CstringT}:
     if val.exprKind == NilX:
       result = val
@@ -1988,11 +2025,34 @@ proc annotateConstantType*(buf: var TokenBuf; typ, n: Cursor) =
     of CastX:
       # `cast[ptr U](addr X)` keeps its cast wrapper through eval; the
       # cast carries the user-declared pointer type that codegen needs.
-      # Validate that we're slotting it into a pointer-typed const and
-      # pass the whole expression through.
+      # `cast[Enum](rawInt)` preserves out-of-range enum bit patterns (from
+      # explicit `cast[E](raw)` or `exprexec.unravelEnum` on dead container
+      # slots), annotating the inner integer to the enum's underlying width.
       case typ.typeKind
       of PtrT, PointerT:
         buf.addSubtree n
+      of EnumT, HoleyEnumT, AnumT:
+        var slot = n
+        inc slot
+        if not cursorIsNil(symType) and slot.isSymbol and
+            pool.symSameEntity(slot.symId, symType.symId):
+          var val = slot
+          skip val
+          var baseType = typ
+          inc baseType # skip enum/onum/anum tag -> underlying integer type
+          let castStart = buf.len
+          buf.addParLe(CastX, n.info)
+          buf.addSubtree symType
+          let opStart = buf.len
+          annotateConstantType(buf, baseType, val)
+          if opStart < buf.len and buf[opStart].kind == ParLe and
+              buf[opStart].tagId == nifpools.ErrT:
+            buf.shrink castStart
+            err = true
+          else:
+            buf.addParRi()
+        else:
+          err = true
       else: err = true
     of NanX, InfX, NeginfX:
       if typ.typeKind == FloatT:
