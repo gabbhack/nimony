@@ -967,7 +967,7 @@ func reversed*(s: openArray[char]): string =
     i = 0
     lastI = 0
     newPos = len(s) - 1
-    blockPos = 0
+    blockPos = -1
     r: Rune
 
   template reverseUntil(pos: int) =
@@ -1015,10 +1015,19 @@ func lastRune*(s: openArray[char]; last: int): (Rune, int) =
     result = (Rune(s[last]), 1)
   else:
     var L = 0
-    while last-L >= 0 and uint(s[last-L]) shr 6 == 0b10: inc(L)
-    var r: Rune
-    fastRuneAt(s, last-L, r, false)
-    result = (r, L+1)
+    while last - L >= 0 and uint(s[last - L]) shr 6 == 0b10:
+      inc(L)
+    if last - L < 0:
+      result = (replRune, 1)
+    else:
+      var
+        endIdx = last - L
+        r: Rune
+      fastRuneAt(s.toOpenArray(0, last), endIdx, r, true)
+      if endIdx == last + 1:
+        result = (r, L + 1)
+      else:
+        result = (replRune, 1)
 
 func size*(r: Rune): int {.noSideEffect, ensures: 1 <= result and result <= 6.} =
   ## Returns the number of bytes the rune ``r`` takes.
@@ -1155,46 +1164,39 @@ func strip*(s: openArray[char], leading = true, trailing = true,
   #   assert a.strip(trailing = false) == "áñyóng   "
 
   var
-    sI = 0          ## starting index into string ``s``
-    eI = len(s) - 1 ## ending index into ``s``, where the last ``Rune`` starts
+    sI = 0          ## starting byte index into ``s``
+    eI = len(s) - 1 ## inclusive ending byte index into ``s``
   if leading:
     var
       i = 0
-      xI: int ## value of ``sI`` at the beginning of the iteration
+      xI: int
       rune: Rune
     while i < len(s):
       xI = i
       fastRuneAt(s, i, rune)
+      if i - xI > 1:
+        for k in xI + 1 ..< i:
+          if not isUtf8Continuation(s[k]):
+            rune = replRune
+            i = xI + 1
+            break
+      elif uint(s[xI]) > 127:
+        rune = replRune
       sI = i # Assume to start from next rune
       if not runes.contains(rune):
         sI = xI # Go back to where the current rune starts
         break
   if trailing:
-    var
-      i = eI
-      xI: int
-      rune: Rune
-    while i >= 0:
-      xI = i
-      fastRuneAt(s, xI, rune)
-      var yI = i - 1
-      while yI >= 0:
-        var
-          yIend = yI
-          pRune: Rune
-        fastRuneAt(s, yIend, pRune)
-        if yIend < xI: break
-        i = yI
-        rune = pRune
-        dec(yI)
+    while eI >= sI:
+      let (rune, L) = lastRune(s, eI)
       if not runes.contains(rune):
-        eI = xI - 1
         break
-      dec(i)
+      dec(eI, L)
   let newLen = eI - sI + 1
-  result = newStringOfCap(newLen)
   if newLen > 0:
-    result.add substr(s.toOpenArray(sI, eI))
+    result = substr(s, sI, eI)
+  else:
+    result = ""
 
 func repeat*(c: Rune, count: Natural): string {.noSideEffect.} =
   ## Returns a string of ``count`` Runes ``c``.

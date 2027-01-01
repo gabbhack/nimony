@@ -9,6 +9,8 @@ from "../../src/lib/platform" import nil
 # way to check a sequence whose whole point is that running it changes nothing.
 import "../../src/nifasm/arm64/encoder"
 import "../../src/nifasm/core/buffers"
+import "../../src/nifasm/core/relocs"
+import "../../src/nifasm/x64/relax"
 
 const
   runTimeoutMs = 30_000
@@ -662,6 +664,69 @@ proc arkhamWinTvarFieldTests() =
          " (want 41 = tv.data survived the block walk and derefed)"
   echo "1 / 1 arkham win64 thread-local field tests successful"
 
+proc checkElfObjFuncAlignment(objPath: string; minFuncs = 1) =
+  ## Verify an ELF64 `ET_REL` object places `.text` at `sh_addralign >= 16` and
+  ## aligns every `STT_FUNC` symbol in `.text` to a 16-byte boundary (`st_value mod 16 == 0`),
+  ## with the very first function starting at section offset 0 rather than 8.
+  let img = readFile(objPath)
+  proc rd16(at: int): int = int(uint8(img[at])) or (int(uint8(img[at + 1])) shl 8)
+  proc rd32(at: int): int =
+    rd16(at) or (rd16(at + 2) shl 16)
+  proc rd64(at: int): uint64 =
+    uint64(uint32(rd32(at))) or (uint64(uint32(rd32(at + 4))) shl 32)
+  if img.len < 64 or not img.startsWith("\x7FELF") or rd16(16) != 1:
+    quit "FAILURE elf-obj alignment: " & objPath & " is not an ELF64 ET_REL object"
+  let shoff = int(rd64(40))
+  let shentsize = rd16(58)
+  let shnum = rd16(60)
+  if shnum < 7 or shentsize < 64:
+    quit "FAILURE elf-obj alignment: unexpected section table in " & objPath
+  # Section 1 is `.text`: `sh_addralign` sits at offset +48 in `Elf64_Shdr`.
+  let textAlign = rd64(shoff + 1 * shentsize + 48)
+  if textAlign < 16'u64 or (textAlign and 15'u64) != 0'u64:
+    quit "FAILURE elf-obj alignment: .text sh_addralign is " & $textAlign & " (want >= 16)"
+  var symOff = 0
+  var symSize = 0
+  for i in 0 ..< shnum:
+    let sh = shoff + i * shentsize
+    if rd32(sh + 4) == 2: # SHT_SYMTAB
+      symOff = int(rd64(sh + 24))
+      symSize = int(rd64(sh + 32))
+      break
+  if symSize == 0:
+    quit "FAILURE elf-obj alignment: missing .symtab in " & objPath
+  var funcCount = 0
+  var sawZeroStart = false
+  let nSyms = symSize div 24
+  for i in 0 ..< nSyms:
+    let s = symOff + i * 24
+    let stInfo = uint8(img[s + 4])
+    let stShndx = rd16(s + 6)
+    let stValue = rd64(s + 8)
+    if (stInfo and 0xF'u8) == 2'u8 and stShndx == 1: # STT_FUNC in .text
+      inc funcCount
+      if stValue == 0'u64: sawZeroStart = true
+      if (stValue and 15'u64) != 0'u64:
+        quit "FAILURE elf-obj alignment: STT_FUNC #" & $i & " in " & objPath &
+             " has st_value=0x" & toHex(stValue, 4) & " (not 0 mod 16)"
+  if funcCount < minFuncs:
+    quit "FAILURE elf-obj alignment: expected >= " & $minFuncs & " STT_FUNC symbols, got " & $funcCount
+  if not sawZeroStart:
+    quit "FAILURE elf-obj alignment: first function in " & objPath & " did not start at .text offset 0"
+
+proc elfObjAlignmentTests() =
+  ## Assemble a multi-proc x86-64 fixture (`call_hello_chain.nif`: `main.0`,
+  ## `relay.0`, `printHello.0`) with `--emit-obj` and verify every function symbol
+  ## starts on a 16-byte boundary from section offset 0 (`base = 0`, not `ElfHeadersSize`).
+  let nifasm = ("tests" / "native" / "bin" / "nifasm").addFileExt(ExeExt)
+  let workDir = "tests" / "native" / "arkham" / "nimcache"
+  createDir workDir
+  let obj = workDir / "call_hello_chain.align.o"
+  exec quoteShell(nifasm) & " --emit-obj -o:" & quoteShell(obj) & " " &
+       quoteShell("tests" / "native" / "call_hello_chain.nif")
+  checkElfObjFuncAlignment(obj, minFuncs = 4)
+  echo "1 / 1 elf-obj code-alignment tests successful"
+
 proc crtTests(label, arch, linker, linkFlags, runner: string;
               fixtures: openArray[(string, int)]) =
   ## `arkham --crt`, `nifasm --emit-obj`, then `linker` as the system linker;
@@ -680,6 +745,8 @@ proc crtTests(label, arch, linker, linkFlags, runner: string;
     exec quoteShell(arkham) & " -a:" & arch & " --crt -o:" & quoteShell(asmNif) & " " &
          quoteShell("tests" / "native" / (name & ".c.nif"))
     exec quoteShell(nifasm) & " --emit-obj -o:" & quoteShell(obj) & " " & quoteShell(asmNif)
+    if arch == "x64":
+      checkElfObjFuncAlignment(obj)
     exec quoteShell(linker) & linkFlags & " -o " & quoteShell(exe) & " " & quoteShell(obj)
     let (_, code) = if runner.len > 0: runProgram(runner, [exe]) else: runProgram(exe)
     if code != want:
@@ -1686,6 +1753,115 @@ proc vgClientRequestEncodingTests() =
   check(X3, X11, X11, "dest in x3")
   check(X4, X3, X16, "dest in x4, block in x3")
   echo "5 / 5 vgreq encoding tests successful"
+
+proc x64RelaxAndElfPaddingTests() =
+  ## Direct unit coverage for pre-sized span reconstruction in `shortenX64Jumps`
+  ## and `alignCodeX64`, plus `writeElf`'s bulk zero-padding invariants.
+  # 1. Empty 0-length buffer (with and without an alignment label at offset 0).
+  var empty = initBuffer()
+  doAssert shortenX64Jumps(empty) == @[0]
+  doAssert empty.data.len == 0
+  doAssert alignCodeX64(empty, @[]) == @[0]
+  doAssert empty.data.len == 0
+
+  var emptyPad = initBuffer()
+  let lZero = emptyPad.createLabel()
+  emptyPad.defineLabel(lZero)
+  doAssert alignCodeX64(emptyPad, @[int(lZero)], alignment = 16, base = 8) == @[8]
+  doAssert emptyPad.data.len == 8
+  doAssert emptyPad.getLabelPosition(lZero) == 8
+  let nop8 = [0x0F'u8, 0x1F, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00]
+  for i in 0 ..< 8: doAssert emptyPad.data[i] == nop8[i]
+
+  # 2. Non-empty buffer with no jumps and no alignment labels.
+  var plain = initBuffer()
+  let prologue = [0x55'u8, 0x48, 0x89, 0xE5, 0x5D, 0xC3]
+  for b in prologue: plain.data.add b
+  doAssert shortenX64Jumps(plain) == @[0, 1, 2, 3, 4, 5, 6]
+  doAssert alignCodeX64(plain, @[]) == @[0, 1, 2, 3, 4, 5, 6]
+  doAssert plain.data.len == prologue.len
+  for i in 0 ..< prologue.len: doAssert plain.data[i] == prologue[i]
+
+  # 3. Multi-span short/long relaxation + alignment crossing + multi-byte NOP pad.
+  var b = initBuffer()
+  let lNear = b.createLabel()
+  let lLoop = b.createLabel()
+  let lAfterLoop = b.createLabel()
+  let lFar = b.createLabel()
+
+  for x in [0x48'u8, 0x31, 0xC0]: b.data.add x               # 0..2: xor rax, rax
+  let jmpNearPos = b.data.len
+  for x in [0xE9'u8, 0, 0, 0, 0]: b.data.add x               # 3..7: jmp lNear -> short EB 05
+  b.addReloc(jmpNearPos, lNear, rkJmp, 5)
+  for x in [0x90'u8, 0x90, 0x48, 0xFF, 0xC0]: b.data.add x   # 8..12: 5B span
+  b.defineLabel(lNear)
+
+  let jeCrossPos = b.data.len
+  for x in [0x0F'u8, 0x84, 0, 0, 0, 0]: b.data.add x         # crosses lLoop -> stays 6B rel32
+  b.addReloc(jeCrossPos, lAfterLoop, rkJe, 6)
+  for x in [0x48'u8, 0x83, 0xC0, 0x01]: b.data.add x         # 4B span -> lLoop at 20 pre-pad
+  b.defineLabel(lLoop)
+
+  for x in [0x48'u8, 0xFF, 0xC8]: b.data.add x               # 3B loop body
+  let jneBackPos = b.data.len
+  for x in [0x0F'u8, 0x85, 0, 0, 0, 0]: b.data.add x         # backward jne lLoop -> short 75 FB
+  b.addReloc(jneBackPos, lLoop, rkJne, 6)
+  b.defineLabel(lAfterLoop)
+
+  let jmpFarPos = b.data.len
+  for x in [0xE9'u8, 0, 0, 0, 0]: b.data.add x               # >127B away -> stays 5B rel32
+  b.addReloc(jmpFarPos, lFar, rkJmp, 5)
+  for _ in 0 ..< 140: b.data.add 0xCC'u8
+  b.defineLabel(lFar)
+  b.data.add 0xC3'u8
+
+  let mapShort = shortenX64Jumps(b, @[int(lLoop)])
+  doAssert mapShort[jmpNearPos] == 3
+  doAssert mapShort[jeCrossPos] == 10
+  doAssert b.relocs.len == 2                                 # jeCross and jmpFar kept rel32
+  let mapAlign = alignCodeX64(b, @[int(lLoop)], alignment = 16, base = 232)
+  doAssert (232 + b.getLabelPosition(lLoop)) mod 16 == 0
+  doAssert b.getLabelPosition(lLoop) == 24                   # 4B pad (0F 1F 40 00) at 20..23
+  doAssert mapAlign[20] == 24
+  finalize(b)
+
+  doAssert b.data[3] == 0xEB'u8 and b.data[4] == 0x05'u8
+  let nop4 = [0x0F'u8, 0x1F, 0x40, 0x00]
+  for i in 0 ..< 4: doAssert b.data[20 + i] == nop4[i]
+  # Backward loop jne at 24 + 3 = 27 -> disp = 24 - (27 + 2) = -5 (0xFB).
+  doAssert b.data[27] == 0x75'u8 and b.data[28] == 0xFB'u8
+  # Alignment-crossing je at 10..15 targets lAfterLoop at 29 -> disp32 = 29 - 16 = 13.
+  doAssert b.data[10] == 0x0F'u8 and b.data[11] == 0x84'u8
+  doAssert b.data[12] == 13'u8 and b.data[13] == 0'u8 and b.data[14] == 0'u8 and b.data[15] == 0'u8
+  # Far jmp at 29..33 skips 140 filler bytes to lFar at 174 -> disp32 = 140 (0x8C).
+  doAssert b.data[29] == 0xE9'u8 and b.data[30] == 140'u8 and b.data[31] == 0'u8
+
+  # 4. `writeElf` bulk zero-padding: `.text`->page and 8-byte section pads are all 0.
+  let nifasm = ("tests" / "native" / "bin" / "nifasm").addFileExt(ExeExt)
+  let workDir = "tests" / "native" / "arkham" / "nimcache"
+  createDir workDir
+  let exe = workDir / "call_hello_chain.pad.elf"
+  exec quoteShell(nifasm) & " -o:" & quoteShell(exe) & " " &
+       quoteShell("tests" / "native" / "call_hello_chain.nif")
+  let img = readFile(exe)
+  proc rd16(at: int): int = int(uint8(img[at])) or (int(uint8(img[at + 1])) shl 8)
+  proc rd32(at: int): int = rd16(at) or (rd16(at + 2) shl 16)
+  proc rd64(at: int): int =
+    int(uint64(uint32(rd32(at))) or (uint64(uint32(rd32(at + 4))) shl 32))
+  let shoff = rd64(40)
+  let shentsize = rd16(58)
+  let shnum = rd16(60)
+  doAssert shnum >= 6 and (shoff and 7) == 0
+  let textEnd = rd64(shoff + 1 * shentsize + 24) + rd64(shoff + 1 * shentsize + 32)
+  let ehOff = rd64(shoff + 2 * shentsize + 24)
+  let ehEnd = ehOff + rd64(shoff + 2 * shentsize + 32)
+  let symOff = rd64(shoff + 3 * shentsize + 24)
+  let shstrEnd = rd64(shoff + 5 * shentsize + 24) + rd64(shoff + 5 * shentsize + 32)
+  doAssert (ehOff and 0xFFF) == 0 and ehOff >= textEnd
+  for i in textEnd ..< ehOff: doAssert uint8(img[i]) == 0'u8
+  for i in ehEnd ..< symOff: doAssert uint8(img[i]) == 0'u8
+  for i in shstrEnd ..< shoff: doAssert uint8(img[i]) == 0'u8
+  echo "4 / 4 x64 relax and ELF bulk-padding tests successful"
 
 const cortexMQemu = "qemu-system-arm"
 const cortexMArgs = ["-M", "mps2-an386", "-cpu", "cortex-m4",
@@ -3102,6 +3278,7 @@ proc arkhamCortexMTests() =
 
 
 vgClientRequestEncodingTests()
+x64RelaxAndElfPaddingTests()
 
 # Cortex-M: encoder-level coverage. Host-independent — it only needs
 # qemu-system-arm, so it runs wherever that is installed.
@@ -3197,6 +3374,7 @@ when defined(linux) or defined(windows):
 # Runs the image only on x86-64 Linux; elsewhere it checks it.
 arkhamBssZeroTailTests()
 arkhamFreestandingTests()
+elfObjAlignmentTests()
 
 # Additionally exercise the AArch64 backend on an x86-64 Linux host by emitting the
 # `linux_arm64` ELF variant and running it under qemu-aarch64 (no-op if qemu is

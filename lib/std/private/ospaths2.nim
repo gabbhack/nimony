@@ -848,13 +848,13 @@ when not defined(nimscript) and supportedSystem:
       # XXX init checking bug:
       result = ""
       var bufsize = MAX_PATH.int32
-      var res = newWideCString(bufsize).toWideCString()
+      var res = newWideCString(bufsize)
       while true:
-        var L = getCurrentDirectoryW(bufsize, res)
+        var L = getCurrentDirectoryW(bufsize, res.toWideCString())
         if L == 0'i32:
           raiseOSError(osLastError())
         elif L > bufsize:
-          res = newWideCString(L).toWideCString()
+          res = newWideCString(L)
           bufsize = L
         else:
           return res$L
