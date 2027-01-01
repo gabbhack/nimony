@@ -609,13 +609,15 @@ proc unravelSet(c: var SynthesizeSerializerCtx; orig: TypeCursor; param: TokenBu
       incIndexVar c, indexVar
   genParRiCall c
 
-proc unravelEnum(c: var SynthesizeSerializerCtx; orig: TypeCursor; param: TokenBuf) =
+proc unravelEnum(c: var SynthesizeSerializerCtx; orig, typ: TypeCursor; param: TokenBuf) =
   c.dest.addParLe CaseS, c.info
   c.dest.add param
-  var enumDecl = orig
+  var enumDecl = typ
+  var baseType: Cursor
   enumDecl.into:  # (enum baseType field1 field2 …)
+    baseType = enumDecl
     skip enumDecl, SkipType  # base type
-    if orig.typeKind == AnumT:
+    if typ.typeKind == AnumT:
       skip enumDecl  # owner object type sym (or dot)
     while enumDecl.hasMore:
       let enumDeclInfo = enumDecl.info
@@ -626,6 +628,19 @@ proc unravelEnum(c: var SynthesizeSerializerCtx; orig: TypeCursor; param: TokenB
           c.dest.addSymUse esym, enumDeclInfo
         c.dest.copyIntoKind StmtsS, enumDeclInfo:
           genStringCall(c, "writeNifSymbol", pool.symString(esym))
+  # Out-of-range enum values (e.g. zeroed dead slots of a non-zero-based
+  # enum in a container) must still serialize to one value so arrays keep
+  # their length and `(kv ...)` fields stay well-formed.
+  c.dest.copyIntoKind ElseU, c.info:
+    c.dest.copyIntoKind StmtsS, c.info:
+      genStringCall(c, "writeNifParLe", "cast")
+      genTypeCall(c, orig)
+      var baseArg = createTokenBuf(8)
+      copyIntoKind baseArg, CastX, c.info:
+        baseArg.addSubtree baseType
+        copyTree baseArg, param
+      entryPoint(c, baseType, readonlyCursorAt(baseArg, 0))
+      genParRiCall c
   c.dest.addParRi() # case
 
 proc primitiveCall(c: var SynthesizeSerializerCtx; name: string; arg: Cursor) =
@@ -712,7 +727,7 @@ proc unravel(c: var SynthesizeSerializerCtx; orig: TypeCursor; param: TokenBuf) 
   of IT, UT, FT, CT, BoolT, DistinctT, RangetypeT:
     entryPoint(c, typ, readonlyCursorAt(param, 0))
   of EnumT, OnumT, AnumT:
-    unravelEnum c, typ, param
+    unravelEnum c, orig, typ, param
   of SetT:
     unravelSet c, typ, param
   of NoType, ErrT, AtT, AndT, OrT, NotT, ProcT, FuncT, IteratorT, ConverterT, MethodT, MacroT, TemplateT,
