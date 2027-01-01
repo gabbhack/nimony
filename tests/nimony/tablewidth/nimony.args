@@ -1,0 +1,4 @@
+define nimTestTinyTableIndex
+define nimNativeAlloc
+define nimMaxHeap=1
+define nimHardenOutOfMem

@@ -2,20 +2,23 @@
 import tables
 
 type
-  HashSet*[T: Keyable] = object ## Hash-backed set of distinct values (implemented as `Table[T, bool]`).
-    t: Table[T, bool]
+  # The key itself records membership. There is no payload to store.
+  Present = object
 
-func initHashSet*[T: Keyable](): HashSet[T] =
-  ## Constructs an empty `HashSet`.
-  HashSet[T](t: initTable[T, bool]())
+  HashSet*[T: Keyable] = object ## Hash-backed set of distinct values.
+    t: Table[T, Present]
+
+func initHashSet*[T: Keyable](initialSize = defaultInitialSize): HashSet[T] =
+  ## Constructs an empty `HashSet` with room for `initialSize` keys.
+  HashSet[T](t: initTable[T, Present](initialSize))
 
 func incl*[T: Keyable](s: var HashSet[T]; x: sink T) =
   ## Inserts `x` into `s`.
-  s.t[x] = true
+  s.t[x] = Present()
 
 func excl*[T: Keyable](s: var HashSet[T]; x: T) =
-  ## Removes `x` from `s` if present.
-  s.t[x] = false
+  ## Removes `x` if present, releasing the set's copy. May change iteration order.
+  s.t.del x
 
 func clear*[T: Keyable](s: var HashSet[T]) =
   ## Removes every element from `s`.
@@ -23,7 +26,7 @@ func clear*[T: Keyable](s: var HashSet[T]) =
 
 func contains*[T: Keyable](s: HashSet[T]; x: T): bool =
   ## True if `x` is in `s`.
-  s.t.getOrDefault(x)
+  s.t.contains(x)
 
 func containsOrIncl*[T: Keyable](s: var HashSet[T]; x: T): bool =
   ## True if `x` was already present; otherwise inserts it and returns false.
@@ -34,20 +37,17 @@ func containsOrIncl*[T: Keyable](s: var HashSet[T]; x: T): bool =
 func missingOrExcl*[T: Keyable](s: var HashSet[T]; x: T): bool =
   ## Returns true if `x` was *not* in `s` (the element was missing).
   ## Otherwise removes `x` from `s` and returns false.
-  result = not contains(s, x)
-  if not result:
-    excl s, x
+  var ignored = Present()
+  result = not s.t.pop(x, ignored)
 
 iterator items*[T: Keyable](s: HashSet[T]): lent T =
   ## Yields each element currently stored in `s`.
-  for k, v in pairs(s.t):
-    if v: yield k
+  for k in keys(s.t):
+    yield k
 
-func len*[T: Keyable](s: HashSet[T]): int =
+func len*[T: Keyable](s: HashSet[T]): int {.inline.} =
   ## Number of elements in the set.
-  result = 0
-  for k, v in pairs(s.t):
-    if v: inc result
+  s.t.len
 
 func `==`*[T: Keyable](a, b: HashSet[T]): bool =
   ## True if `a` and `b` have the same elements, however each was built.
@@ -78,17 +78,17 @@ func excl*[T: Keyable](s: var HashSet[T]; other: HashSet[T]) =
 # ---------------------------- OrderedSet ---------------------------------
 
 type
-  OrderedSet*[T: Keyable] = object ## Hash-backed set that remembers insertion order (implemented as `OrderedTable[T, bool]`).
-    t: OrderedTable[T, bool]
+  OrderedSet*[T: Keyable] = object ## Hash-backed set that remembers insertion order.
+    t: OrderedTable[T, Present]
 
 func initOrderedSet*[T: Keyable](): OrderedSet[T] =
   ## Constructs an empty `OrderedSet`.
-  OrderedSet[T](t: initOrderedTable[T, bool]())
+  OrderedSet[T](t: initOrderedTable[T, Present]())
 
 func incl*[T: Keyable](s: var OrderedSet[T]; x: sink T) =
   ## Inserts `x` at the end of `s`. An element that is already present keeps
   ## its position.
-  s.t[x] = true
+  s.t[x] = Present()
 
 func toOrderedSet*[T: Keyable](keys: openArray[T]): OrderedSet[T] =
   ## Creates an ordered set of the elements of `keys`, in the order of their

@@ -4,7 +4,7 @@ import std/tables
 # `const t: Table[K, V] = expr` flows through the same path as const
 # seqs: the sub-compile runs the expression for real (allocating with
 # the system allocator), then the `ptr UncheckedArray[T]` fields of the
-# resulting Table's two seqs (`data`, `hashes`) get serialised via the
+# resulting Table's `data` and `hashes.small` seqs get serialised via the
 # ptr-to-nif rule as `(addr (aconstr (uarray T) …))`. Hexer's nifcgen
 # hoists each aconstr to an anonymous module-level static array.
 #
@@ -44,7 +44,7 @@ func makeBig(): Table[string, int] =
   for i in 0 ..< 6:
     result[$i] = i
 
-# More than four entries also serialises the open-addressed `hashes` index.
+# More than four entries also serialises the `hashes` index.
 const big: Table[string, int] = makeBig()
 assert big.len == 6
 assert big.getOrDefault("3", -1) == 3

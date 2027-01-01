@@ -21,6 +21,9 @@ import ".." / lengc / [leng_model]
 import ".." / lib / symparser
 from ".." / lib / nifcoreparse import nil
 
+# Most owners have at most four dependencies, fitting the linear scan.
+const initialDeps = 4
+
 type
   ModuleAnalysis* = object
     uses*: Table[SymId, HashSet[SymId]]
@@ -70,7 +73,7 @@ proc tr(n: var Cursor; a: var ModuleAnalysis; owner: SymId) =
       if owner == SymId(0):
         a.roots.incl(n.symId)
       else:
-        if not a.uses.hasKey(owner): a.uses[owner] = initHashSet[SymId]()
+        if not a.uses.hasKey(owner): a.uses[owner] = initHashSet[SymId](initialDeps)
         a.uses.getOrQuit(owner).incl(n.symId)
     inc n
   of SymbolDef, UnknownToken, EofToken, ParLe, ParRi, ExtendedSuffix, LineInfoLit, DotToken, Ident, StrLit, CharLit, IntLit, UIntLit, FloatLit: inc n
@@ -188,7 +191,7 @@ proc readModuleAnalysis*(infile: string): ModuleAnalysis =
       elif n.cursorTagId == depTag:
         n.into:                                 # (uses ...)
           let key = n.symId
-          result.uses[key] = initHashSet[SymId]()
+          result.uses[key] = initHashSet[SymId](initialDeps)
           skip n
           while n.hasMore:
             if n.kind == Symbol:
