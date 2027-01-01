@@ -194,11 +194,26 @@ proc addNumber*(b: var Builder; s: string) =
 
 #  ------------ Atoms ------------------------
 
-proc addIdent*(b: var Builder; s: string) =
+proc putUInt64(b: var Builder; u0: uint64) {.inline.} =
+  if u0 == 0'u64:
+    b.put '0'
+  else:
+    var buf {.noinit.}: array[24, char]
+    var idx = 0
+    var u = u0
+    while u > 0'u64:
+      buf[idx] = char(ord('0') + int(u mod 10'u64))
+      u = u div 10'u64
+      inc idx
+    reserve b, idx
+    while idx > 0:
+      dec idx
+      b.raw[b.offs] = buf[idx]
+      inc b.offs
+
+proc addIdentBytes*(b: var Builder; src: ptr UncheckedArray[char]; sLen: int) =
   addSep b
-  let sLen = s.len
   if sLen > 0:
-    let src = readRawData(s)
     let c0 = src[0]
     if c0 in {' ', '.', '0'..'9', '+', '-', '~'} or c0.needsEscape:
       b.escape c0
@@ -210,6 +225,59 @@ proc addIdent*(b: var Builder; s: string) =
         b.escape c
       else:
         b.put c
+
+proc addIdent*(b: var Builder; s: string) =
+  addIdentBytes(b, readRawData(s), s.len)
+
+proc addSymbolBytes*(b: var Builder; src: ptr UncheckedArray[char]; sLen: int;
+                     isDef = false): int =
+  ## Emit raw symbol bytes, returning the number of unescaped dots in `1..<sLen`.
+  addSep b
+  if isDef: b.put ':'
+  result = 0
+  if sLen > 0:
+    let c0 = src[0]
+    if c0 in {'.', '0'..'9', '+', '-', '~'} or c0.needsEscape:
+      b.escape c0
+    else:
+      b.put c0
+    for i in 1..<sLen:
+      let c = src[i]
+      # Symbols imported from C can have a space like "struct foo".
+      if c == ' ' or c.needsEscape:
+        b.escape c
+      else:
+        if c == '.': inc result
+        b.put c
+
+proc addSymbolStart*(b: var Builder; s: string; isDef = false): int {.inline.} =
+  ## Start emitting a multi-part symbol with its `<name>` component.
+  addSymbolBytes(b, readRawData(s), s.len, isDef)
+
+proc addSymbolDotInt*(b: var Builder; v: int32) {.inline.} =
+  ## Append `.<v>` (a non-negative numeric disambiguator) to the symbol being built.
+  assert v >= 0'i32
+  b.put '.'
+  putUInt64(b, uint64(v))
+
+proc addSymbolDotPart*(b: var Builder; s: string): int {.inline.} =
+  ## Append `.<part>` to the symbol being built, returning `1 + dotsInPart`.
+  b.put '.'
+  result = 1
+  let sLen = s.len
+  if sLen > 0:
+    let src = readRawData(s)
+    for i in 0 ..< sLen:
+      let c = src[i]
+      if c == ' ' or c.needsEscape:
+        b.escape c
+      else:
+        if c == '.': inc result
+        b.put c
+
+proc addSymbolTrailingDot*(b: var Builder) {.inline.} =
+  ## Append the trailing `.` of a self-module compressed symbol.
+  b.put '.'
 
 proc addSymbolImpl(b: var Builder; s: string; len: int): int {.inline.} =
   ## Returns the number of dots in the symbol.
@@ -257,15 +325,19 @@ proc addSymbolDefRetIsGlobal*(b: var Builder; s: string; dottedSuffix = ""): boo
     inc L
   result = addSymbolImpl(b, s, L) >= 2
 
-proc addStrLit*(b: var Builder; s: string) =
+proc addStrLitBytes*(b: var Builder; src: ptr UncheckedArray[char]; sLen: int) =
   addSep b
   b.put '"'
-  for c in s:
+  for i in 0 ..< sLen:
+    let c = src[i]
     if needsEscape c:
       b.escape c
     else:
       b.put c
   b.put '"'
+
+proc addStrLit*(b: var Builder; s: string) =
+  addStrLitBytes(b, readRawData(s), s.len)
 
 proc addEmpty*(b: var Builder; count = 1) =
   addSep b
@@ -283,11 +355,15 @@ proc addCharLit*(b: var Builder; c: char) =
 
 proc addIntLit*(b: var Builder; i: int64) =
   addSep b
-  b.put $i
+  if i < 0'i64:
+    b.put '-'
+    putUInt64(b, 0'u64 - cast[uint64](i))
+  else:
+    putUInt64(b, uint64(i))
 
 proc addUIntLit*(b: var Builder; u: uint64) =
   addSep b
-  b.put $u
+  putUInt64(b, u)
   b.put 'u'
 
 proc attachLineInfo*(b: var Builder; col, line: int32; file = "")
