@@ -1988,11 +1988,20 @@ proc annotateConstantType*(buf: var TokenBuf; typ, n: Cursor) =
     of CastX:
       # `cast[ptr U](addr X)` keeps its cast wrapper through eval; the
       # cast carries the user-declared pointer type that codegen needs.
-      # Validate that we're slotting it into a pointer-typed const and
-      # pass the whole expression through.
+      # `cast[Enum](rawInt)` is emitted by `exprexec.unravelEnum` for
+      # out-of-range raw enum bit patterns (e.g. zeroed dead slots in a
+      # container of a non-zero-based enum).
       case typ.typeKind
       of PtrT, PointerT:
         buf.addSubtree n
+      of EnumT, HoleyEnumT, AnumT:
+        var slot = n
+        inc slot
+        if not cursorIsNil(symType) and slot.isSymbol and
+            pool.symSameEntity(slot.symId, symType.symId):
+          buf.addSubtree n
+        else:
+          err = true
       else: err = true
     of NanX, InfX, NeginfX:
       if typ.typeKind == FloatT:

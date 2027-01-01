@@ -14,9 +14,7 @@ const
   HighBits = 0x8080808080808080'u64
   LowBits = 0x7f7f7f7f7f7f7f7f'u64
   Ones = 0x0101010101010101'u64
-  HashThreshold = 4
   defaultInitialSize* = 32
-  growthFactor = 2
 
 type
   Keyable* = concept of Hashable ## Types usable as table keys: `Hashable` plus `==`.
@@ -32,11 +30,10 @@ type
     count: int
     used: int # Live entries plus deleted slots.
 
-func mustRehash(length, counter: int): bool {.inline.} =
-  result = (length < counter div 2 + counter) or (length - counter < 4)
-
 func initGroup[K, V](g: var TableGroup[K, V]) {.inline.} =
-  g.ctrl = 0
+  # Zero first so dead slots hold deterministic bytes (e.g. for `const Table`),
+  # then run `=wasMoved` so types with non-zero moved-from sentinels stay valid.
+  zeroMemIns(g)
   for j in 0 ..< GroupSize:
     `=wasMoved`(g.keys[j])
     `=wasMoved`(g.vals[j])
@@ -47,13 +44,15 @@ func newGroups[K, V](size: int): seq[TableGroup[K, V]] {.requires: size >= 0.} =
     initGroup(result[i])
 
 func takeVal[T](x: var T): T {.nodestroy, inline.} =
-  # Move `x` out without `HasDefault`, leaving it in the `=wasMoved` state.
+  # Move `x` out without `HasDefault`, leaving it zeroed and in `=wasMoved` state.
   result = x
+  zeroMemIns(x)
   `=wasMoved`(x)
 
 func clearSlot[T](x: var T) {.inline.} =
-  # Release a live slot without `HasDefault`, leaving it in `=wasMoved` state.
+  # Release a live slot without `HasDefault`, leaving it zeroed and in `=wasMoved` state.
   `=destroy`(x)
+  zeroMemIns(x)
   `=wasMoved`(x)
 
 func mixedHash(h: Hash): Hash {.inline.} =
@@ -185,7 +184,10 @@ func lookup[K: Keyable, V](t: Table[K, V]; k: K; h: Hash): int {.inline.} =
       return -1 - (if firstVacant >= 0: firstVacant else: i)
     if firstVacant < 0 and (ctrl and HighBits) != HighBits:
       firstVacant = i
-  result = if firstVacant >= 0: -1 - firstVacant else: -1
+  if firstVacant >= 0:
+    return -1 - firstVacant
+  # The load limit guarantees a free slot even if all keys collide.
+  raiseAssert "Table has no free slot"
 
 func findSlot[K: Keyable, V](t: Table[K, V]; k: K): int {.inline.} =
   if t.count == 0: -1
@@ -517,6 +519,13 @@ func `==`*[K: Keyable, V: Equatable](s, t: Table[K, V]): bool =
 
 # --------------------------- OrderedTable --------------------------------
 
+const
+  HashThreshold = 4
+  growthFactor = 2
+
+func mustRehash(length, counter: int): bool {.inline.} =
+  result = (length < counter div 2 + counter) or (length - counter < 4)
+
 type
   HashEntry = object
     fullhash: Hash
@@ -587,8 +596,14 @@ func otRebuildHashPart[K: Keyable, V](t: var OrderedTable[K, V]) =
 
 func otFillHashPart[K: Keyable, V](t: var OrderedTable[K, V]) =
   ## Builds a COMPLETE index for `data`, or leaves `hashes` empty.
+  ##
+  ## Sized for what `data` already holds rather than a fixed minimum: this runs
+  ## again after an earlier attempt could not allocate, by which time `data` may
+  ## be far past `HashThreshold`, and an index too small for it would leave
+  ## `emptySlot` with no free slot to find.
   var cap = HashThreshold*2
   while mustRehash(cap, t.data.len): cap = cap * 2
+  # doubled from a positive start and only until it outgrows `data`
   {.assume: cap > 0.}
   t.hashes = newSeq[HashEntry](cap)
   if t.hashes.len == 0: return
@@ -599,12 +614,18 @@ func otFillHashPart[K: Keyable, V](t: var OrderedTable[K, V]) =
 func otRawGet[K: Keyable, V](t: OrderedTable[K, V]; k: K; kh: Hash): int {.
     ensures: result < t.data.len.} =
   if t.data.len <= HashThreshold or t.hashes.len == 0:
+    # No index: either the table is still tiny, or the index could not be
+    # allocated. A linear scan is slow but correct, and correctness is what
+    # matters here -- answering "absent" would make `[]=` store a second copy
+    # of a key that is already present.
     for i in 0 ..< t.data.len:
       if t.data[i][0] == k: return i
   else:
     var h = probeStart(kh)
     while isIndexed(t.hashes[h and high(t.hashes).uint]):
       let d = t.hashes[h and high(t.hashes).uint]
+      # `position` points into `data` for every filled entry; an entry that
+      # does not is no match rather than a read past its end
       if d.fullhash == kh and d.position >= 1 and d.position <= t.data.len and
           t.data[d.position-1][0] == k:
         return d.position-1
@@ -613,14 +634,29 @@ func otRawGet[K: Keyable, V](t: OrderedTable[K, V]; k: K; kh: Hash): int {.
 
 func otRawPut[K: Keyable, V](t: var OrderedTable[K, V]; k: sink K; v: sink V; h: Hash) =
   if t.hashes.len == 0:
+    # `otFillHashPart` is the only thing that builds an index from `data`;
+    # `resize` merely grows an existing one, so using it here would leave an
+    # index that is non-empty and yet missing every key already stored, and
+    # `otRawGet` would trust it.
     if t.data.len >= HashThreshold:
       otFillHashPart t
   elif mustRehash(t.hashes.len, t.data.len):
     resize t.hashes
     if mustRehash(t.hashes.len, t.data.len):
+      # The index could not grow. Storing the pair anyway would eventually fill
+      # every slot, and both probe loops in this module assume a free slot
+      # exists -- a lookup for an absent key would then never terminate. Refuse
+      # the insert instead: it is an allocation failure like any other, and the
+      # table stays consistent and usable.
       return
   let oldLen = t.data.len
   t.data.add (k, v)
+  # Two ways this can have no new entry to index: an index that could not be
+  # allocated (`hashes` empty), or an `add` that could not allocate -- which
+  # leaves `data` untouched, so `data.len` is the test. Indexing anyway would
+  # write a slot whose `position` names an old pair: `otRawGet` compares keys
+  # and so never matches it, but it stays filled forever, and enough of them
+  # make `emptySlot` spin on a probe sequence with no free slot left.
   if t.data.len > oldLen and t.hashes.len > 0:
     t.hashes[emptySlot(t.hashes, h)] = HashEntry(fullhash: h, position: t.data.len)
 
@@ -762,6 +798,11 @@ func mgetOrPut*[K: Keyable, V](t: var OrderedTable[K, V]; key: sink K;
     let oldLen = t.data.len
     otRawPut(t, key, val, hc)
     idx = t.data.len-1
+    # When the insert was refused, `data.len-1` names the pair before the one
+    # asked for, so a reference to someone else's value would escape. Both tests
+    # matter: `idx < 0` for a table that is still empty, and `len <= oldLen` for
+    # a refusal that left a non-empty one. Keeping `idx < 0` explicit is also
+    # what tells the contract prover that the index below is in range.
     if idx < 0 or t.data.len <= oldLen:
       raiseAssert "out of memory"
   result = t.data[idx][1]
