@@ -35,5 +35,26 @@ when defined(linux):
   if code != 0 or output != "module init called\nhi from lib\n":
     quit "FAILURE: host exited with " & $code & " and printed:\n" & output
   echo "applib: NimMain passed"
+
+  # Move a C export to another module. Updating the old archive in place
+  # leaves both definitions and the linker picks the stale one first.
+  let main = cache / "wrapper.nim"
+  let ic = cache / "ic"
+  for (name, value) in [("olddep", 1), ("newdep", 2)]:
+    writeFile(cache / (name & ".nim"), "proc answer(): cint {.cdecl, exportc.} = " & $value & "\n")
+    writeFile(main, "import " & name & "\n")
+    let cmd = nimony & " c --app:staticlib --nimcache:" & ic.quoteShell & " " & main.quoteShell
+    if execShellCmd(cmd & " >> " & log.quoteShell & " 2>&1") != 0:
+      quit "FAILURE: " & cmd & "; see " & log
+  var archive = ""
+  for f in walkDirRec(ic):
+    if f.extractFilename == "libwrapper.a": archive = f
+  if archive.len == 0: quit "FAILURE: no libwrapper.a under " & ic
+  let client = cache / "client.c"
+  writeFile(client, "int answer(void); int main(void) { return answer() != 2; }\n")
+  let test = "cc " & client.quoteShell & " " & archive.quoteShell & " -o " & host.quoteShell
+  if execShellCmd(test) != 0 or execShellCmd(host.quoteShell) != 0:
+    quit "FAILURE: expected the current definition of answer in the static library"
+  echo "applib: static archive update passed"
 else:
   echo "applib: skipped (needs a Linux host)"
