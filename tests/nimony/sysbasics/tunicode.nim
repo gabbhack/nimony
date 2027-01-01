@@ -249,3 +249,82 @@ block: # a truncated multibyte sequence at the end is clamped, as in Nim 2
   assert "ab\xE2\x82".runeStrAtPos(2) == "\xE2\x82"
   let big = "ab\xE2\x82SECRET"
   assert big.toOpenArray(0, 3).runeStrAtPos(2) == "\xE2\x82"
+
+block: # exhaustive ASCII 0..127 + negative rune parity
+  for code in 0 .. 127:
+    let r = Rune(code)
+    let isUp = code >= ord('A') and code <= ord('Z')
+    let isLo = code >= ord('a') and code <= ord('z')
+    let isSp = code == 0x20 or (code >= 0x09 and code <= 0x0D)
+    assert isUpper(r) == isUp
+    assert isLower(r) == isLo
+    assert isAlpha(r) == (isUp or isLo)
+    assert isWhiteSpace(r) == isSp
+    assert toLower(r) == (if isUp: Rune(code + 32) else: r)
+    assert toUpper(r) == (if isLo: Rune(code - 32) else: r)
+  let neg = Rune(-1)
+  assert not isUpper(neg)
+  assert not isLower(neg)
+  assert not isAlpha(neg)
+  assert not isWhiteSpace(neg)
+  assert toLower(neg) == neg
+  assert toUpper(neg) == neg
+
+block: # toRunes / $(seq[Rune]) / add(Rune) on SSO, heap, multi-byte & invalid runes
+  let emptyRunes: seq[Rune] = @[]
+  assert $emptyRunes == ""
+  assert toRunes("").len == 0
+  let mixed = "Hello, Мир! 日本語 🚀 0123456789"
+  let rs = toRunes(mixed)
+  assert rs.len == mixed.runeLen
+  assert $rs == mixed
+  let asciiLong = "TheQuickBrownFoxJumpsOverTheLazyDog0123456789"
+  assert toLower(asciiLong) == "thequickbrownfoxjumpsoverthelazydog0123456789"
+  assert toUpper(asciiLong) == "THEQUICKBROWNFOXJUMPSOVERTHELAZYDOG0123456789"
+  assert swapCase(asciiLong) == "tHEqUICKbROWNfOXjUMPSoVERtHElAZYdOG0123456789"
+  assert title("hello world\tfoo\nbar αlpha βeta") == "Hello World\tFoo\nBar Αlpha Βeta"
+  var built = ""
+  built.add Rune('A')
+  built.add "€".runeAt(0)
+  built.add "🚀".runeAt(0)
+  built.add Rune(-1) # ignored like fastToUTF8Copy
+  assert built == "A€🚀"
+  assert $(@[Rune('x'), Rune(-1), "ö".runeAt(0)]) == "xö"
+
+func ctfeUnicodeCheck(): (string, string, int, string) =
+  var s1 = "ab"
+  s1.add Rune(0x00E4)
+  var s2 = "long_heap_prefix_for_unicode_add_"
+  for r in toRunes("ΑΒΓΔΕ"):
+    s2.add r
+  let longText = "Αlpha Βeta Γamma Δelta Εpsilon Ζeta Ηta Θeta Ιota Κappa Λambda"
+  let rs = toRunes(longText)
+  result = (s1, s2, rs.len, $rs)
+
+const
+  CtfeUniCheck = ctfeUnicodeCheck()
+  CtfeUniLowerSso = toLower("AbγδΕ")
+  CtfeUniUpperSso = toUpper("AbγδΕ")
+  CtfeUniLowerLong = toLower("Αlpha Βeta Γamma Δelta Εpsilon Ζeta Ηta Θeta Ιota Κappa Λambda")
+  CtfeUniUpperLong = toUpper("Αlpha Βeta Γamma Δelta Εpsilon Ζeta Ηta Θeta Ιota Κappa Λambda")
+  CtfeUniSwapLong = swapCase("Αlpha Βeta Γamma Δelta Εpsilon")
+  CtfeUniTitleLong = title("αlpha βeta γamma δelta εpsilon ζeta")
+  CtfeUniPreds = isAlpha(Rune('A')) and isAlpha(Rune(0x03B1)) and not isAlpha(Rune('9')) and
+                 isWhiteSpace(Rune(' ')) and isWhiteSpace(Rune(0x00A0)) and not isWhiteSpace(Rune('x'))
+
+when CtfeUniCheck[0] == "abä" and
+     CtfeUniCheck[1] == "long_heap_prefix_for_unicode_add_ΑΒΓΔΕ" and
+     CtfeUniCheck[2] == 62 and
+     CtfeUniCheck[3] == "Αlpha Βeta Γamma Δelta Εpsilon Ζeta Ηta Θeta Ιota Κappa Λambda" and
+     CtfeUniLowerSso == "abγδε" and CtfeUniUpperSso == "ABΓΔΕ" and
+     CtfeUniLowerLong == "αlpha βeta γamma δelta εpsilon ζeta ηta θeta ιota κappa λambda" and
+     CtfeUniUpperLong == "ΑLPHA ΒETA ΓAMMA ΔELTA ΕPSILON ΖETA ΗTA ΘETA ΙOTA ΚAPPA ΛAMBDA" and
+     CtfeUniSwapLong == "αLPHA βETA γAMMA δELTA εPSILON" and
+     CtfeUniTitleLong == "Αlpha Βeta Γamma Δelta Εpsilon Ζeta" and
+     CtfeUniPreds:
+  const CtfeUnicodeOk = true
+else:
+  const CtfeUnicodeOk = false
+
+block: # CTFE regression check
+  assert CtfeUnicodeOk
