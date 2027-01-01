@@ -1178,3 +1178,86 @@ block: # parseInt
   when sizeof(int) == 4:
     assert intFails("4294967298")                 # 2 if it were truncated
     assert intFails("-2147483649")
+
+block: # replace(char) SSO, heap, no-op COW
+  let lowerHeap = "abcdefghijklmnopqrstuvwxyz0123456789"
+  var rc = replace(lowerHeap, '!', '?')
+  assert rc == lowerHeap
+  rc[0] = '!'
+  assert lowerHeap[0] == 'a'
+  assert replace(lowerHeap, 'a', 'a') == lowerHeap
+  assert replace("0123456789abcdef0123", '0', '9') == "9123456789abcdef9123"
+  assert replace("0123456789abcdef", 'f', 'F') == "0123456789abcdeF"
+
+block: # find / count / replace / replaceWord long-window & short-window parity
+  let longHay = repeat("abcd1234efgh5678", 10) # 160 bytes (>= 64)
+  assert longHay.find("efgh") == 8
+  assert longHay.find("efgh", 9) == 24
+  assert longHay.find("5678", 0, 15) == 12
+  assert longHay.find("5678", 0, 14) == -1
+  assert longHay.find("zz") == -1
+  assert longHay.find("gh") == 10
+  assert longHay.find("gh", 150) == 154
+  assert longHay.find("notfoundneedle") == -1
+  assert longHay.find('8') == 15
+  assert longHay.find('8', 16) == 31
+  assert longHay.find('!') == -1
+
+  assert count(longHay, "efgh") == 10
+  assert count(longHay, "gh") == 10
+  assert count(longHay, "8") == 10
+  assert count(longHay, "zzzz") == 0
+  assert count("short", "muchlongerneedle") == 0
+  let aaa = repeat("a", 80)
+  assert count(aaa, "aa") == 40
+  assert count(aaa, "aa", overlapping = true) == 79
+  assert count(aaa, "aaa") == 26
+  assert count(aaa, "aaa", overlapping = true) == 78
+  let ababa = repeat("ab", 50) & "a"
+  assert count(ababa, "aba") == 25
+  assert count(ababa, "aba", overlapping = true) == 50
+
+  # replace no-match COW & single-char delegation & long haystack
+  var rNoMatch = replace(longHay, "NO_MATCH_HERE", "XYZ")
+  assert rNoMatch == longHay
+  rNoMatch[0] = 'Z'
+  assert longHay[0] == 'a'
+  assert replace(longHay, "a", "A") == replace(longHay, 'a', 'A')
+  assert replace(longHay, "efgh", "XY").len == 140
+  assert replace(longHay, "12", "9999").len == 180
+
+  # replaceWord on long haystack (SkipTable path) + non-word match COW
+  let longWords = repeat("foo foobar bar_foo foo! ", 6) # 144 bytes
+  assert replaceWord(longWords, "foo", "baz") == repeat("baz foobar bar_foo baz! ", 6)
+  let noWordBoundary = repeat("foobar barfoo ", 10)
+  var rwNoMatch = replaceWord(noWordBoundary, "foo", "baz")
+  assert rwNoMatch == noWordBoundary
+  rwNoMatch[0] = 'X'
+  assert noWordBoundary[0] == 'f'
+  assert replaceWord("a ab ba a", "a", "X") == "X ab ba X"
+  assert replaceWord(repeat("ab abc zab ab ", 6), "ab", "XY") == repeat("XY abc zab XY ", 6)
+
+const
+  CtfeLongLower = "the quick brown fox jumps over the lazy dog and runs away fast"
+  CtfeLongMixed = "The Quick Brown Fox Jumps Over The Lazy Dog And Runs Away Fast"
+  CtfeLong70 = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu!"
+  CtfeFindChar = find(CtfeLongMixed, 'D', 10, 50)
+  CtfeFindShort = find(CtfeLongMixed, "Lazy")
+  CtfeFindLong = find(CtfeLong70, "lambda")
+  CtfeCountOverlap = count("aaaaa", "aa", overlapping = true)
+  CtfeCountNoOverlap = count(repeat("aba", 25), "aba", overlapping = false)
+  CtfeReplChar = replace(CtfeLongLower, ' ', '_')
+  CtfeReplStr = replace(CtfeLong70, "epsilon", "EPS")
+  CtfeReplWord = replaceWord(CtfeLong70, "epsilon", "EPSILON")
+
+when CtfeFindChar == 40 and CtfeFindShort == 35 and CtfeFindLong == 57 and
+     CtfeCountOverlap == 4 and CtfeCountNoOverlap == 25 and
+     CtfeReplChar == "the_quick_brown_fox_jumps_over_the_lazy_dog_and_runs_away_fast" and
+     CtfeReplStr == "alpha beta gamma delta EPS zeta eta theta iota kappa lambda mu nu!" and
+     CtfeReplWord == "alpha beta gamma delta EPSILON zeta eta theta iota kappa lambda mu nu!":
+  const CtfeStrutilsSearchReplaceOk = true
+else:
+  const CtfeStrutilsSearchReplaceOk = false
+
+block: # CTFE regression check
+  assert CtfeStrutilsSearchReplaceOk
