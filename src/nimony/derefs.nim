@@ -2294,7 +2294,32 @@ proc skipRangeBase(t: TypeCursor): TypeCursor =
     var isDist = false
     result = skipDistinct(result, isDist)
 
-proc enumHasNegative(enumBody: Cursor): bool =
+proc enumBaseBits(enumBody: Cursor; bits: int): int =
+  result = bits
+  var baseType = enumBody
+  inc baseType
+  if baseType.typeKind in {IntT, UIntT}:
+    var b = baseType
+    inc b
+    if b.kind == IntLit and b.intVal > 0:
+      result = int(b.intVal)
+
+proc enumHasOrdinal(enumBody: Cursor; target: xint): bool =
+  result = false
+  let dtk = enumBody.typeKind
+  var fields = enumBody
+  fields.peekInto:
+    skip fields, SkipType
+    if dtk == AnumT:
+      skip fields, AnyType
+    while fields.hasMore:
+      let field = takeLocal(fields, SkipFinalParRi)
+      var fval = field.val
+      inc fval # skip tuple tag
+      if getConstOrdinalValue(fval) == target:
+        return true
+
+proc enumHasBitPattern(enumBody: Cursor; bitsVal, maskBits: uint64): bool =
   result = false
   let dtk = enumBody.typeKind
   var fields = enumBody
@@ -2307,37 +2332,61 @@ proc enumHasNegative(enumBody: Cursor): bool =
       var fval = field.val
       inc fval # skip tuple tag
       let fx = getConstOrdinalValue(fval)
-      if not isNaN(fx) and fx.isNegative:
-        return true
+      if not isNaN(fx):
+        var err = false
+        let fbits = (if fx.isNegative: cast[uint64](asSigned(fx, err)) else: asUnsigned(fx, err)) and maskBits
+        if not err and fbits == bitsVal:
+          return true
 
-proc enumBaseBits(enumBody: Cursor; bits: int): int =
-  result = bits
+proc enumOrdinalFitsStorage(enumBody: Cursor; x: xint; tb: int): bool =
+  ## True if `x` is representable by `enumBody`'s backing integer storage type
+  ## (excluding bit patterns already claimed by a declared member with a
+  ## different ordinal).
   var baseType = enumBody
   inc baseType
-  if baseType.typeKind in {IntT, UIntT}:
-    var b = baseType
-    inc b
-    if b.kind == IntLit and b.intVal > 0:
-      result = int(b.intVal)
+  var err = false
+  if baseType.typeKind == UIntT:
+    if x.isNegative: return false
+    let u = asUnsigned(x, err)
+    if err: return false
+    if tb > 0 and tb < 64 and u >= (1'u64 shl tb): return false
+    result = true
+  elif baseType.typeKind == IntT:
+    let i = asSigned(x, err)
+    if err: return false
+    if tb > 0 and tb < 64:
+      let lim = 1'i64 shl (tb - 1)
+      if i < -lim or i >= lim: return false
+    result = true
+  else:
+    result = false
 
-proc emitEvalEnumRangeCheck(c: var Context; destEnum, srcType, srcScalar, argN: Cursor;
+proc emitEvalEnumRangeCheck(c: var Context; destEnum, destRange, srcType, srcScalar, argN: Cursor;
                             info: NifLineInfo) =
   ## During `exprexec` sub-compilation, wraps a checked enum conversion operand
-  ## in an inline membership check so out-of-range `E(x)` still fails even
-  ## though `unravelEnum` preserves raw out-of-range bit patterns for `cast`.
+  ## in an inline membership check so out-of-range `E(x)` or `SubE(x)` still
+  ## fails even though `unravelEnum` preserves raw out-of-range bit patterns
+  ## for `cast`.
+  var hasBounds = false
+  var rangeLo = zero()
+  var rangeHi = zero()
+  if not cursorIsNil(destRange) and destRange.typeKind == RangetypeT:
+    var b = destRange.childCursor
+    skip b # base type
+    rangeLo = getConstOrdinalValue(b)
+    skip b
+    rangeHi = getConstOrdinalValue(b)
+    hasBounds = not isNaN(rangeLo) and not isNaN(rangeHi)
   let x = tryEvalOrdinal(c.bits, argN)
   var matchedVal = default(Cursor)
-  if not isNaN(x) and matchEnumOrdinal(destEnum, x, c.bits, matchedVal):
+  if not isNaN(x) and matchEnumOrdinal(destEnum, x, c.bits, matchedVal) and
+      (not hasBounds or (rangeLo <= x and x <= rangeHi)):
     c.dest.addSubtree argN
     return
-  var srcIsUnsigned = srcScalar.typeKind == UIntT
-  var enumCastBits = 0
-  if srcScalar.typeKind in {EnumT, HoleyEnumT, AnumT}:
-    var enumBase = srcScalar
-    inc enumBase
-    if enumBase.typeKind == UIntT or not enumHasNegative(srcScalar):
-      srcIsUnsigned = true
-      enumCastBits = enumBaseBits(srcScalar, c.bits)
+  let srcIsEnum = srcScalar.typeKind in {EnumT, HoleyEnumT, AnumT}
+  let srcIsUnsigned = srcScalar.typeKind == UIntT or srcIsEnum
+  let enumCastBits = if srcIsEnum: enumBaseBits(srcScalar, c.bits) else: 0
+  let maskBits = if enumCastBits > 0 and enumCastBits < 64: (1'u64 shl enumCastBits) - 1'u64 else: high(uint64)
   inc c.tmpCounter
   let tmpSym = pool.symId("`ec." & $c.tmpCounter)
   c.dest.addParLe(ExprX, info)
@@ -2359,9 +2408,20 @@ proc emitEvalEnumRangeCheck(c: var Context; destEnum, srcType, srcScalar, argN: 
       var fval = field.val
       inc fval # skip tuple tag
       let fx = getConstOrdinalValue(fval)
-      if not isNaN(fx):
+      if not isNaN(fx) and (not hasBounds or (rangeLo <= fx and fx <= rangeHi)):
         var ferr = false
-        if srcIsUnsigned:
+        if srcIsEnum:
+          # Compare in `srcScalar`'s unsigned storage-width bit representation:
+          # include every destination ordinal that matches a declared member of
+          # `srcScalar` (including e.g. `0x80000000'u32` alongside `lo = -1`),
+          # or fits `srcScalar`'s storage without colliding with another member.
+          let fbits = (if fx.isNegative: cast[uint64](asSigned(fx, ferr)) else: asUnsigned(fx, ferr)) and maskBits
+          if not ferr:
+            if enumHasOrdinal(srcScalar, fx) or
+                (enumOrdinalFitsStorage(srcScalar, fx, enumCastBits) and
+                 not enumHasBitPattern(srcScalar, fbits, maskBits)):
+              valsBuf.addUIntLit(fbits, info)
+        elif srcIsUnsigned:
           if not fx.isNegative:
             let u = asUnsigned(fx, ferr)
             if not ferr:
@@ -2379,9 +2439,7 @@ proc emitEvalEnumRangeCheck(c: var Context; destEnum, srcType, srcScalar, argN: 
       c.dest.copyIntoKind ConvX, info:
         c.dest.copyIntoKind (if srcIsUnsigned: UIntT else: IntT), info:
           c.dest.addIntLit(64, info)
-        if srcIsUnsigned and enumCastBits > 0:
-          # Signed-backed enums with high-bit unsigned members (e.g. `0x80000000'u32`
-          # stored in `int32`) must zero-extend at their storage width first.
+        if srcIsEnum and enumCastBits > 0:
           c.dest.copyIntoKind CastX, info:
             c.dest.copyIntoKind UIntT, info:
               c.dest.addIntLit(enumCastBits, info)
@@ -2497,18 +2555,25 @@ proc tr(c: var Context; n: var Cursor; e: Expects; expected: Cursor = default(Cu
         takeTree c.dest, n # the type slot is a type, never an expression
         if c.evaluating and convKind in {ConvX, HconvX} and n.hasMore:
           var isDist = false
-          let destEnum = skipRangeBase(skipDistinct(target, isDist))
+          let destUnder = skipDistinct(target, isDist)
+          let destIsRange = destUnder.typeKind == RangetypeT
+          let destEnum = skipRangeBase(destUnder)
           if destEnum.typeKind in {EnumT, HoleyEnumT, AnumT}:
             let srcType = skipModifier(getType(c.typeCache, n))
             var srcDist = false
-            let srcScalar = skipRangeBase(skipDistinct(srcType, srcDist))
-            if not sameTrees(destEnum, srcScalar) and
+            let srcUnder = skipDistinct(srcType, srcDist)
+            let srcScalar = skipRangeBase(srcUnder)
+            let skipCheck =
+              if destIsRange: sameTrees(destUnder, srcUnder)
+              else: sameTrees(destEnum, srcScalar)
+            if not skipCheck and
                 srcScalar.typeKind in {FloatT, CharT, IntT, UIntT, BoolT, EnumT, HoleyEnumT, AnumT}:
               var argBuf = createTokenBuf(8)
               swap c.dest, argBuf
               tr c, n, WantT, target
               swap c.dest, argBuf
-              emitEvalEnumRangeCheck(c, destEnum, srcType, srcScalar, beginRead(argBuf), info)
+              let destRange = if destIsRange: destUnder else: default(Cursor)
+              emitEvalEnumRangeCheck(c, destEnum, destRange, srcType, srcScalar, beginRead(argBuf), info)
         while n.hasMore:
           tr c, n, WantT, target
     of DerefX:

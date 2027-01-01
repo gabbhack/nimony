@@ -36,6 +36,10 @@ type
     webA = 0
     webB = 0x80000000'u32
 
+  WideEnumMixed = enum
+    wemLo = -1
+    wemHi = 0x80000000'u32
+
   HoleyZero = enum
     hzA = 0
     hzB = 2
@@ -251,3 +255,22 @@ assert ord(SubColor(distSubDirect)) == 0
 assert ord(SubColor(distSubVia)) == 0
 assert ord(SubColor(distSubArr[0])) == 0 and SubColor(distSubArr[1]) == Blue
 assert distSubDeq.len == 2 and SubColor(distSubDeq[0]) == Blue and SubColor(distSubDeq[1]) == Green
+
+# 20. Mixed signed/high-bit enum cross-conversion via `exprexec`.
+func makeWideFromMixed(v: WideEnumMixed): WideEnumB = WideEnumB(v)
+const wideMixedVal = makeWideFromMixed(wemHi)
+assert ord(wideMixedVal) == 0x80000000 and wideMixedVal == webB
+
+# 21. Unwrapping `distinct range[...]` inline, named, and inside `block:`.
+const distSubUnwrapInline = ord(SubColor(cast[DistSubColor](0)))
+const distSubUnwrapNamed = ord(SubColor(distSubDirect))
+const distSubUnwrapBlock = block: ord(SubColor(cast[DistSubColor](0)))
+assert distSubUnwrapInline == 0
+assert distSubUnwrapNamed == 0
+assert distSubUnwrapBlock == 0
+
+# 22. Integer range cast vs in-range conversion inside `block:`.
+type IntRange3 = range[1..3]
+const intRangeOk = int(block: IntRange3(cast[int](3'u64)))
+const intRangeCast = int(block: cast[IntRange3](4'u64))
+assert intRangeOk == 3 and intRangeCast == 4

@@ -1222,6 +1222,23 @@ proc truncFloat(c: var EvalContext; intType: Cursor; f: float64; n: Cursor): Cur
   else:
     cannotEval n
 
+proc unwrapRangeCastFromExec(n: Cursor): Cursor =
+  ## If `n` is a `(cast T inner)` wrapping a `RangetypeT` (possibly under
+  ## `distinct`) emitted by `exprexec` whose inner operand should be unwrapped
+  ## (not a bare literal of an enum range already normalized by `evalCast`),
+  ## returns `inner`; otherwise returns `default(Cursor)`.
+  result = default(Cursor)
+  if n.isTagLit and n.exprKind == CastX:
+    var castTarget = n.childCursor
+    var isDist = false
+    let under = skipDistinct(castTarget, isDist)
+    if under.typeKind == RangetypeT:
+      var inner = castTarget
+      skip inner
+      if inner.kind notin {IntLit, UIntLit, CharLit} or
+          toTypeImpl(under.childCursor).typeKind notin {EnumT, HoleyEnumT, AnumT}:
+        result = inner
+
 proc evalImpl(c: var EvalContext; n: var Cursor): Cursor
 
 proc eval*(c: var EvalContext; n: var Cursor): Cursor =
@@ -1239,22 +1256,12 @@ proc eval*(c: var EvalContext; n: var Cursor): Cursor =
   of NanX: result = floatValue(c, NaN, result.info)
   else:
     if (result.kind == Symbol and not c.keepEnumFields) or
-        result.exprKind in {ConvX, HconvX}:
-      # a sub-compile spells an enum value as its field, and a value of a
-      # distinct type as a conversion
+        result.exprKind in {ConvX, HconvX} or
+        not cursorIsNil(unwrapRangeCastFromExec(result)):
+      # a sub-compile spells an enum value as its field, a distinct value as a
+      # conversion, and a range (or distinct range) value as a cast
       var value = result
       result = evalImpl(c, value)
-    elif result.exprKind == CastX:
-      var isDist = false
-      let under = skipDistinct(result.childCursor, isDist)
-      if under.typeKind == RangetypeT:
-        var inner = result.childCursor
-        skip inner
-        let baseKind = toTypeImpl(under.childCursor).typeKind
-        if baseKind notin {EnumT, HoleyEnumT, AnumT} or inner.kind notin {IntLit, UIntLit, CharLit}:
-          # a sub-compile spells a range (or distinct range) value as a cast
-          var value = result
-          result = evalImpl(c, value)
 
 proc evalImpl(c: var EvalContext; n: var Cursor): Cursor =
   result = default(Cursor)
@@ -1435,6 +1442,12 @@ proc evalImpl(c: var EvalContext; n: var Cursor): Cursor =
         else:
           result = matchedVal
       elif targetType.typeKind == RangetypeT:
+        if val.exprKind == CastX:
+          var valDist = false
+          if sameTrees(skipDistinct(val.childCursor, valDist), targetType):
+            # Unwrapping `distinct R` back to `R` (`R(cast[D](0))`) or an
+            # identity conversion of the same range preserves the bit pattern.
+            return val
         # a range value is spelled as a literal of the range's base type
         var bound = targetType.childCursor
         let rangeBase = toTypeImpl(bound)
@@ -2012,16 +2025,10 @@ proc annotateConstantType*(buf: var TokenBuf; typ, n: Cursor) =
         if n.isTagLit and n.exprKind in {ConvX, HconvX, DconvX}:
           inc n
           skip n # type
-        elif n.isTagLit and n.exprKind == CastX:
-          var castTarget = n.childCursor
-          var castIsDist = false
-          let under = skipDistinct(castTarget, castIsDist)
-          if under.typeKind == RangetypeT:
-            var inner = castTarget
-            skip inner
-            if inner.kind notin {IntLit, UIntLit, CharLit} or
-                toTypeImpl(under.childCursor).typeKind notin {EnumT, HoleyEnumT, AnumT}:
-              n = inner
+        else:
+          let unwrapped = unwrapRangeCastFromExec(n)
+          if not cursorIsNil(unwrapped):
+            n = unwrapped
         typ = decl.body
         inc typ # distinct tag
         continue
@@ -2038,14 +2045,10 @@ proc annotateConstantType*(buf: var TokenBuf; typ, n: Cursor) =
     if n.isTagLit and n.exprKind in {ConvX, HconvX}:
       inc val
       skip val # type
-    elif n.isTagLit and n.exprKind == CastX:
-      var castTarget = n.childCursor
-      if toTypeImpl(castTarget).typeKind == RangetypeT:
-        var inner = castTarget
-        skip inner
-        if inner.kind notin {IntLit, UIntLit, CharLit} or
-            toTypeImpl(typ.childCursor).typeKind notin {EnumT, HoleyEnumT, AnumT}:
-          val = inner
+    else:
+      let unwrapped = unwrapRangeCastFromExec(n)
+      if not cursorIsNil(unwrapped):
+        val = unwrapped
     annotateConstantType(buf, typ.childCursor, val)
     while opened > 0:
       buf.addParRi()

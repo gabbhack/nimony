@@ -32,17 +32,26 @@ tests/nimony/errmsgs/tconstenum_outofrange.nim(52, 39) Error: value out of range
 tests/nimony/errmsgs/tconstenum_outofrange.nim(53, 26) Error: cannot evaluate expression at compile time: block: 1..9(2)
 
 value out of range
-tests/nimony/errmsgs/tconstenum_outofrange.nim(54, 34) Error: Type mismatch at [position]
+tests/nimony/errmsgs/tconstenum_outofrange.nim(54, 39) Error: value out of range: 1..9(cast[Holey](2))
+tests/nimony/errmsgs/tconstenum_outofrange.nim(55, 30) Error: cannot evaluate expression at compile time: block: 1..9(cast[Holey](2))
+
+value out of range
+tests/nimony/errmsgs/tconstenum_outofrange.nim(56, 28) Error: cannot evaluate expression at compile time: block: (var h: Holey = cast[Holey](2); if hA <= h and h <= hC: 1..9(h)
+else: 1..9(hA))
+
+value out of range
+tests/nimony/errmsgs/tconstenum_outofrange.nim(60, 40) Error: value out of range: 1..3(cast[int64](4'u64))
+tests/nimony/errmsgs/tconstenum_outofrange.nim(61, 34) Error: Type mismatch at [position]
 code()
 [1] ptrConst does not match constraint ZeroBased (declared in tests/nimony/errmsgs/tconstenum_outofrange.nim(31, 1))
-tests/nimony/errmsgs/tconstenum_outofrange.nim(55, 48) Error: Type mismatch at [position]
+tests/nimony/errmsgs/tconstenum_outofrange.nim(62, 48) Error: Type mismatch at [position]
 code()
 [1] (cast
  (pointer
   (notnil))1) does not match constraint ZeroBased (declared in tests/nimony/errmsgs/tconstenum_outofrange.nim(31, 1))
-tests/nimony/errmsgs/tconstenum_outofrange.nim(56, 44) Error: Type mismatch at [position]
+tests/nimony/errmsgs/tconstenum_outofrange.nim(63, 44) Error: Type mismatch at [position]
 ptrCode()
 [1] enumConst does not match constraint pointer not nil (declared in tests/nimony/errmsgs/tconstenum_outofrange.nim(32, 1))
-tests/nimony/errmsgs/tconstenum_outofrange.nim(57, 54) Error: Type mismatch at [position]
+tests/nimony/errmsgs/tconstenum_outofrange.nim(64, 54) Error: Type mismatch at [position]
 typedPtrCode()
 [1] enumConst does not match constraint ptr int64 not nil (declared in tests/nimony/errmsgs/tconstenum_outofrange.nim(33, 1))

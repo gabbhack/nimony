@@ -2883,10 +2883,19 @@ proc checkInRange(c: var FirContext; value: Cursor; lo, hi: xint;
     else:
       cannotProve c, value.info, reportUnprovable, "cannot prove value is in range " & $lo & ".." & $hi
 
-proc checkRangeAssign(c: var FirContext; targetType, value: Cursor) =
+proc checkRangeAssign(c: var FirContext; targetType, value: Cursor; fromConv = false) =
   ## Emit and discharge the `lo <= value <= hi` obligation for a value bound to a
-  ## `range[lo..hi]`-typed target. A `cast` is the unchecked escape hatch.
-  if value.exprKind in {CastX, BaseobjX}: return
+  ## `range[lo..hi]`-typed target. A `cast` to the target range is the unchecked
+  ## escape hatch, and unwrapping `distinct R` back to `R` preserves the range.
+  if value.exprKind == BaseobjX: return
+  if value.exprKind == CastX:
+    if not fromConv: return
+    var castTarget = value.childCursor
+    var castDist = false
+    let castBase = skipDistinct(castTarget, castDist)
+    var tgtDist = false
+    let tgtBase = skipDistinct(targetType, tgtDist)
+    if sameTrees(castBase, tgtBase): return
   var lo = zero()
   var hi = zero()
   if not staticRangeBounds(targetType, lo, hi): return
@@ -4715,7 +4724,7 @@ proc traverseExpr(c: var FirContext; pc: var Cursor; call: var CallContext) =
         # A checked conversion to a `range[lo..hi]` carries the same obligation
         # as an assignment. `cast` is an unchecked escape hatch and is exempt.
         if not isCast:
-          checkRangeAssign c, convType, pc
+          checkRangeAssign c, convType, pc, fromConv = true
         traverseExpr c, pc, call
     of AddX, SubX, MulX, NegX:
       pc.loopInto:

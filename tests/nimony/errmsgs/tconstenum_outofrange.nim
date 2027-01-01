@@ -27,7 +27,7 @@ type
 
 const zeroConst = 0
 const ptrConst = cast[pointer](1)
-const enumConst = cast[Color](3)
+const enumConst = cast[Color](4)
 proc code[X: static[ZeroBased]](): int = ord(X)
 proc ptrCode[X: static[pointer]](): int = cast[int](X)
 proc typedPtrCode[X: static[ptr int]](): int = cast[int](X)
@@ -51,6 +51,13 @@ const badTrunc = block: Color(257)
 const badOtherEnum = Kind(cast[Color](0))
 const badSubHoleyDirect = ord(SubHoley(2))
 const badSubHoleyBlock = block: SubHoley(2)
+const badSubHoleyCastDirect = SubHoley(cast[Holey](2))
+const badSubHoleyCastBlock = block: SubHoley(cast[Holey](2))
+const badSubHoleyGuarded = block:
+  var h = cast[Holey](2)
+  if h >= hA and h <= hC: SubHoley(h) else: SubHoley(hA)
+type IntRange3 = range[1..3]
+const badIntRangeDirect = int(IntRange3(cast[int](4'u64)))
 let badStaticPtr = code[ptrConst]()
 let badStaticPtrDirect = code[cast[pointer](1)]()
 let badStaticEnumAsPtr = ptrCode[enumConst]()
