@@ -210,13 +210,6 @@ proc traverseTypes(m: var MainModule; o: var TypeOrder) =
         o.forwardedDecls.add n, TypedefKeyword
     inc i
 
-func integralBits(t: Cursor): string {.inline.} =
-  let res = intVal(t)
-  if res == -1:
-    result = ""
-  else: # 8, 16, 32, 64 etc.
-    result = $res
-
 proc genProcTypePragma(c: var GeneratedCode; n: Cursor) =
   # ProcTypePragma ::= CallingConvention | Attribute
   case n.pragmaKind
@@ -309,20 +302,56 @@ template atom(c: var GeneratedCode; s, name: string; isConst: bool) =
   c.add s
   maybeAddName(c, name, isConst)
 
-proc atomNumber(c: var GeneratedCode; n: var Cursor; typeName, name: string; isConst: bool) =
-  var s: string
+func scalarTypeToken(tk: LengType; bits: int64): PredefinedToken {.inline.} =
+  case tk
+  of IT:
+    case bits
+    of -1: NITok
+    of 8: NI8Tok
+    of 16: NI16Tok
+    of 32: NI32Tok
+    of 64: NI64Tok
+    else: IgnoreMe
+  of UT:
+    case bits
+    of -1: NUTok
+    of 8: NU8Tok
+    of 16: NU16Tok
+    of 32: NU32Tok
+    of 64: NU64Tok
+    else: IgnoreMe
+  of FT:
+    case bits
+    of 32: NF32Tok
+    of 64: NF64Tok
+    else: IgnoreMe
+  of BoolT:
+    NB8Tok
+  of CT:
+    if bits == 8: NC8Tok else: IgnoreMe
+  else:
+    IgnoreMe
+
+proc atomNumber(c: var GeneratedCode; n: var Cursor; tk: LengType; typeName, name: string; isConst: bool) =
+  var tok = IgnoreMe
+  var s = ""
   n.into:
     # Empty type tags like `(bool)` have no children — guard with hasMore
     # before peeking, otherwise we'd read the next sibling.
     if n.hasMore and n.kind == IntLit:
-      s = typeName & integralBits(n)
+      let bits = intVal(n)
+      tok = scalarTypeToken(tk, bits)
+      if tok == IgnoreMe:
+        s = if bits == -1: typeName else: typeName & $bits
       inc n
     else:
-      s = typeName
+      tok = scalarTypeToken(tk, -1)
+      if tok == IgnoreMe:
+        s = typeName
     while n.hasMore:
       case n.typeQual
       of RoQ:
-        c.add "const "
+        c.add ConstKeyword
         skip n
       of AtomicQ:
         if c.m.config.backend == backendC:
@@ -346,6 +375,7 @@ proc atomNumber(c: var GeneratedCode; n: var Cursor; typeName, name: string; isC
         of ImportcP, ImportcppP:
           n.into:
             if n.kind == StrLit:
+              tok = IgnoreMe
               s = c.m.pool.strings[n.litId]
               inc n
             else:
@@ -355,7 +385,11 @@ proc atomNumber(c: var GeneratedCode; n: var Cursor; typeName, name: string; isC
           skip n
         else:
           error c.m, "expected number qualifier but got: ", n
-  atom(c, s, name, isConst)
+  if tok != IgnoreMe:
+    c.add tok
+    maybeAddName(c, name, isConst)
+  else:
+    atom(c, s, name, isConst)
 
 proc atomPointer(c: var GeneratedCode; n: var Cursor; name: string; isConst: bool) =
   var elem: Cursor
@@ -443,39 +477,47 @@ proc genProcType(c: var GeneratedCode; n: var Cursor; name = ""; isConst = false
     c.add "void"
   c.add ParRi
 
-proc mangleSym(c: var GeneratedCode; s: SymId): string =
+proc mangleSym(c: var GeneratedCode; s: SymId): Token =
+  let cached = c.symTokens.getOrDefault(s)
+  if uint32(cached) != 0'u32:
+    return cached
   let x = c.m.getDeclOrNil(s)
-  if x != nil and x.extern != StrId(0):
-    if x.kind == ProcY and x.bareImport:
-      # A bare-importc proc keeps its mangled C identifier; its prototype
-      # carries an `__asm__` label binding it to the real symbol (see
-      # `genProcDecl`). Using the libc identifier here would collide with a
-      # header prototype whenever a splice moves the reference into a module
-      # that includes that header.
-      result = mangleToC(c.m.pool.symString(s))
+  let name =
+    if x != nil and x.extern != StrId(0):
+      if x.kind == ProcY and x.bareImport:
+        # A bare-importc proc keeps its mangled C identifier; its prototype
+        # carries an `__asm__` label binding it to the real symbol (see
+        # `genProcDecl`). Using the libc identifier here would collide with a
+        # header prototype whenever a splice moves the reference into a module
+        # that includes that header.
+        mangleToC(c.m.pool.symString(s))
+      else:
+        c.m.pool.strings[x.extern]
     else:
-      result = c.m.pool.strings[x.extern]
-  else:
-    result = mangleToC(c.m.pool.symString(s))
+      mangleToC(c.m.pool.symString(s))
+  result = c.tokens.getOrIncl(name)
+  c.symTokens[s] = result
 
 proc genType(c: var GeneratedCode; n: var Cursor; name = ""; isConst = false) =
   case n.typeKind
   of VoidT:
-    atom(c, "void", name, isConst)
+    c.add VoidTok
+    maybeAddName(c, name, isConst)
     skip n
   of IT:
-    atomNumber(c, n, "NI", name, isConst)
+    atomNumber(c, n, IT, "NI", name, isConst)
   of UT:
-    atomNumber(c, n, "NU", name, isConst)
+    atomNumber(c, n, UT, "NU", name, isConst)
   of FT:
-    atomNumber(c, n, "NF", name, isConst)
+    atomNumber(c, n, FT, "NF", name, isConst)
   of BoolT:
-    atomNumber(c, n, "NB8", name, isConst)
+    atomNumber(c, n, BoolT, "NB8", name, isConst)
   of CT:
-    atomNumber(c, n, "NC", name, isConst)
+    atomNumber(c, n, CT, "NC", name, isConst)
   of NoType:
     if n.kind == Symbol:
-      atom(c, mangleSym(c, n.symId), name, isConst)
+      c.add mangleSym(c, n.symId)
+      maybeAddName(c, name, isConst)
       inc n
     else:
       error c.m, "node is not a type: ", n
