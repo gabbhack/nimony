@@ -1024,7 +1024,14 @@ proc semConvArg(c: var SemContext; dest: var TokenBuf; destType: Cursor; arg: It
     # *into* a range still owes `lo <= value <= hi`, and that obligation is
     # discharged at the conversion site by the contract analysis
     # (`contracts_fir.checkRangeAssign`), not here.
-    discard "ok"
+    if destBase.typeKind in {EnumT, HoleyEnumT, AnumT} and
+        not sameTrees(destBase, srcBase) and
+        not destBase.containsGenericParams and not srcBase.containsGenericParams:
+      let x = tryEvalOrdinal(c.g.config.bits, arg.n)
+      var matchedVal = default(Cursor)
+      if not isNaN(x) and not matchEnumOrdinal(destBase, x, c.g.config.bits, matchedVal):
+        c.buildErr dest, info, "value out of range: " & asNimCode(arg.n)
+        return
     # XXX Add hderef here somehow
     dest.addSubtree arg.n
   elif isDistinct:

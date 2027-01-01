@@ -1,0 +1,10 @@
+tests/nimony/errmsgs/tconstenum_outofrange.nim(15, 12) Error: expected constant integer value but got: cast[pointer not nil](1)
+tests/nimony/errmsgs/tconstenum_outofrange.nim(18, 37) Error: cannot evaluate expression at compile time: cast[pointer not nil](-1) == cast[pointer not nil](18446744073709551615'u64)
+tests/nimony/errmsgs/tconstenum_outofrange.nim(19, 24) Error: value out of range: 0
+tests/nimony/errmsgs/tconstenum_outofrange.nim(20, 18) Error: cannot evaluate expression at compile time: block: Color(value out of range: 0)
+
+value out of range: 0
+tests/nimony/errmsgs/tconstenum_outofrange.nim(21, 21) Error: cannot evaluate expression at compile time: block: Color(value out of range: zeroConst)
+
+value out of range: zeroConst
+tests/nimony/errmsgs/tconstenum_outofrange.nim(22, 26) Error: value out of range: cast[Color](0)

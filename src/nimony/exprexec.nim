@@ -872,6 +872,26 @@ proc collectUsedSymsFromExpr(c: var SynthesizeSerializerCtx; s: var SemContext; 
   c.usedModules.incl(s.g.config.nifcachePath / SystemModuleSuffix)
   emitUsedDecls(c, s, stack, handledSyms, inlineDefs)
 
+proc firstErrMsg(expr: Cursor): string =
+  var n = expr
+  var errNode = default(Cursor)
+  if n.isTagLit:
+    if n.cursorTagId == nifpools.ErrT:
+      errNode = n
+    else:
+      n.linearScan:
+        if n.cursorTagId == nifpools.ErrT:
+          errNode = n
+          break
+  if not cursorIsNil(errNode):
+    inc errNode # past ErrT
+    skip errNode # past orig
+    while errNode.isDotToken: inc errNode
+    if errNode.isStringLit:
+      result = pool.strings[errNode.strId]
+    else:
+      result = "expression has errors"
+
 proc executeExpr*(s: var SemContext; expr: Cursor; expectedType: TypeCursor;
                   dest: var TokenBuf; info: NifLineInfo): string {.nimcall.} =
   ## Sub-compile and run an arbitrary expression (typically a `block:` whose
@@ -937,6 +957,8 @@ proc executeExpr*(s: var SemContext; expr: Cursor; expectedType: TypeCursor;
 
   rewriteSymsToIdents c
 
+  if c.errorMsg.len == 0:
+    c.errorMsg = firstErrMsg(expr)
   if c.errorMsg.len > 0:
     result = ensureMove c.errorMsg
   else:

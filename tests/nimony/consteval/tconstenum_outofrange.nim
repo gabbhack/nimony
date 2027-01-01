@@ -21,6 +21,15 @@ type
 
   SubColor = range[Red..Blue]
   DistColor = distinct Color
+  DistPtr = distinct pointer
+
+  OtherEnum = enum
+    oeC
+    oeD
+
+  WideEnum = enum
+    weA = 0
+    weB = 0x80000000'u32
 
   Kind = enum
     kA = 1
@@ -110,3 +119,30 @@ assert not eqRed and eqSelf and ltRed
 assert ord(cMask) == 255
 assert cValid == Green
 assert ord(cNeg) == -3 and ordNeg == -3
+
+# 8. `distinct pointer` cast keeps pointer address truncation semantics.
+const distPtrByte = int(cast[uint8](cast[DistPtr](259)))
+assert distPtrByte == 3
+
+# 9. Self-cast of high-bit unsigned enum member preserves its declared value.
+const weCast = cast[WideEnum](weB)
+const weSame = (weCast == weB)
+assert weSame and ord(weCast) == ord(weB) and ord(weCast) == 0x80000000
+
+# 10. Follow-up `cast[float32]` and `cast[pointer]` on `cast[Enum](raw)`.
+const fFromEnum = cast[float32](cast[Color](0))
+const pFromEnum = cast[pointer](cast[Color](3))
+assert fFromEnum == 0.0'f32
+assert cast[int](pFromEnum) == 3
+
+# 11. Converting `cast[E](0)` to another enum where 0 is valid, and direct
+#     `cast[distinct E](0)` matching `exprexec` results.
+const convOther = OtherEnum(cast[Color](0))
+assert convOther == oeC
+
+func makeDistColor(): DistColor = cast[DistColor](0)
+const distVia = makeDistColor()
+const distDirect = cast[DistColor](0)
+assert ord(Color(distVia)) == 0
+assert ord(Color(distDirect)) == 0
+assert ord(Color(distVia)) == ord(Color(distDirect))
