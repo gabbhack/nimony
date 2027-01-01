@@ -590,7 +590,7 @@ proc unravelSet(c: var SynthesizeSerializerCtx; orig: TypeCursor; param: TokenBu
   declareIndexVar c, indexVar, asSigned(first, err)
   # the element is our int indexVar, converted back to the set's base type
   var indexVarAsBuf = createTokenBuf(4)
-  copyIntoKind indexVarAsBuf, ConvX, c.info:
+  copyIntoKind indexVarAsBuf, CastX, c.info:
     indexVarAsBuf.addSubtree baseType
     indexVarAsBuf.addSymUse indexVar, c.info
 
@@ -659,18 +659,23 @@ proc entryPoint(c: var SynthesizeSerializerCtx; orig: TypeCursor; arg: Cursor) =
   let typ = toTypeImpl orig
   case typ.typeKind
   of DistinctT, RangetypeT:
-    # do not lose the type (`range` uses `cast` so out-of-range values from
-    # `cast[SubRange](raw)` or dead container slots survive re-evaluation):
+    # do not lose the type (`range` and `distinct` over `range` use `cast`
+    # so out-of-range values from `cast[SubRange](raw)` or dead container
+    # slots survive re-evaluation without triggering range checks):
+    var isDist = false
+    let underIsRange = skipDistinct(orig, isDist).typeKind == RangetypeT
     genStringCall(c, "writeNifParLe",
-      if typ.typeKind == RangetypeT: "cast" else: "conv")
+      if underIsRange: "cast" else: "conv")
     # we simply generate the type as a raw string:
     genTypeCall(c, orig)
     let baseType = typ.childCursor
     if typ.typeKind == DistinctT:
       # the serializers only accept the base type and a distinct type does
-      # not convert to it implicitly, so unwrap `arg` (#2926):
+      # not convert to it implicitly, so unwrap `arg` (#2926); use `cast`
+      # when unwrapping to a range so `contracts_fir` does not reject
+      # out-of-range `cast[distinct SubRange](raw)` values:
       var baseArg = createTokenBuf(8)
-      copyIntoKind baseArg, ConvX, c.info:
+      copyIntoKind baseArg, (if underIsRange: CastX else: ConvX), c.info:
         baseArg.addSubtree baseType
         baseArg.addSubtree arg
       entryPoint(c, baseType, readonlyCursorAt(baseArg, 0))

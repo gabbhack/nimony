@@ -21,6 +21,7 @@ type
 
   SubColor = range[Red..Blue]
   DistColor = distinct Color
+  DistSubColor = distinct SubColor
   DistPtr = distinct pointer
 
   OtherEnum = enum
@@ -30,6 +31,14 @@ type
   WideEnum = enum
     weA = 0
     weB = 0x80000000'u32
+
+  WideEnumB = enum
+    webA = 0
+    webB = 0x80000000'u32
+
+  HoleyZero = enum
+    hzA = 0
+    hzB = 2
 
   SmallNeg {.size: 1.} = enum
     snA = -2
@@ -194,3 +203,51 @@ assert runtimeUnreachable() == Red
 assert ctUnreachable == Red
 assert ctValidVar == Green
 assert ctValidFunc == Blue
+
+# 15. Holey enum sets via `exprexec` (`unravelSet` must not reject gaps).
+const holeySet = block: {hzA, hzB}
+assert hzA in holeySet and hzB in holeySet
+
+# 16. Cross-enum conversion of high-bit unsigned enum member in `exprexec`.
+func makeWideB(x: WideEnum): WideEnumB = WideEnumB(x)
+const wideBVal = makeWideB(weB)
+assert ord(wideBVal) == 0x80000000 and wideBVal == webB
+
+# 17. Nested `const`, `when`, and `static` enum conversions inside `exprexec` procs.
+func twoVal(): int = 2
+func staticColorOrd[X: static[Color]](): int = ord(X)
+func nestedConstColor(): Color =
+  const c1 = Color(sizeof(uint16))
+  const c2 = Color(twoVal())
+  let k = staticColorOrd[c1]()
+  when Color(sizeof(uint16)) == Green:
+    assert c1 == Green and c2 == Green and k == 2
+    c1
+  else:
+    Red
+const ctNestedColor = nestedConstColor()
+assert nestedConstColor() == Green and ctNestedColor == Green
+
+# 18. Widening `SubColor` to `Color` agrees across named, direct, and `block:`.
+const subToColorNamed = Color(subDirectOor)
+const subToColorDirect = Color(cast[SubColor](0))
+const subToColorBlock = block: Color(cast[SubColor](0))
+assert ord(subToColorNamed) == 0
+assert ord(subToColorDirect) == 0
+assert ord(subToColorBlock) == 0
+
+# 19. `distinct range[Red..Blue]` across direct `cast`, `exprexec`, array, and `Deque`.
+const distSubDirect = cast[DistSubColor](0)
+func makeDistSub(): DistSubColor = cast[DistSubColor](0)
+const distSubVia = makeDistSub()
+func makeDistSubArr(): array[2, DistSubColor] = [cast[DistSubColor](0), DistSubColor(Blue)]
+const distSubArr = makeDistSubArr()
+func makeDistSubDeq(): Deque[DistSubColor] =
+  result = initDeque[DistSubColor](4)
+  result.addFirst(DistSubColor(Green))
+  result.addFirst(DistSubColor(Blue))
+const distSubDeq = makeDistSubDeq()
+assert ord(SubColor(distSubDirect)) == 0
+assert ord(SubColor(distSubVia)) == 0
+assert ord(SubColor(distSubArr[0])) == 0 and SubColor(distSubArr[1]) == Blue
+assert distSubDeq.len == 2 and SubColor(distSubDeq[0]) == Blue and SubColor(distSubDeq[1]) == Green

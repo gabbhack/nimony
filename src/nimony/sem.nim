@@ -978,91 +978,6 @@ proc skipRangeBase(t: TypeCursor): TypeCursor =
     var isDistinct = false
     result = skipDistinct(result, isDistinct)
 
-proc emitEvalEnumPanic(dest: var TokenBuf; info: NifLineInfo) =
-  ## Emits `{.cast(noSideEffect).}: panic("value out of range\n")` so the
-  ## `exprexec` runtime enum check stays valid inside `func` bodies.
-  dest.copyIntoKind PragmaxS, info:
-    dest.copyIntoKind PragmasU, info:
-      dest.copyIntoKind CastP, info:
-        dest.copyIntoKind PragmasU, info:
-          dest.addParPair(NoSideEffectP, info)
-    dest.copyIntoKind StmtsS, info:
-      dest.copyIntoKind CallS, info:
-        dest.addSymUse pool.symId("panic.0." & SystemModuleSuffix), info
-        dest.addStrLit "value out of range\n", info
-
-proc emitEvalEnumRangeCheck(c: var SemContext; dest: var TokenBuf;
-                            destBase, srcType, srcBase, argN: Cursor;
-                            info: NifLineInfo) =
-  ## During `exprexec` sub-compilation, wraps a checked enum conversion operand
-  ## in an inline membership check so out-of-range `E(x)` still fails even
-  ## though `unravelEnum` preserves raw out-of-range bit patterns for `cast`.
-  let x = tryEvalOrdinal(c.g.config.bits, argN)
-  var matchedVal = default(Cursor)
-  if not isNaN(x) and matchEnumOrdinal(destBase, x, c.g.config.bits, matchedVal):
-    dest.addSubtree argN
-    return
-  let srcScalar = skipRangeBase(srcBase)
-  var srcIsUnsigned = srcScalar.typeKind == UIntT
-  if srcScalar.typeKind in {EnumT, HoleyEnumT, AnumT}:
-    var enumBase = srcScalar
-    inc enumBase
-    srcIsUnsigned = enumBase.typeKind == UIntT
-  var tmpName = "`ec"
-  c.makeLocalSym(tmpName)
-  let tmpSym = pool.symId(tmpName)
-  dest.addParLe(ExprX, info)
-  let tmpDeclStart = dest.len
-  dest.addParLe(LetS, info)
-  dest.addSymDef(tmpSym, info)
-  dest.addDotToken()
-  dest.addDotToken()
-  dest.addSubtree srcType
-  dest.addSubtree argN
-  dest.addParRi()
-  publish c, dest, tmpSym, tmpDeclStart
-  var valsBuf = createTokenBuf(8)
-  let dtk = destBase.typeKind
-  var fields = destBase
-  fields.peekInto:
-    skip fields, SkipType
-    if dtk == AnumT:
-      skip fields, AnyType
-    while fields.hasMore:
-      let field = takeLocal(fields, SkipFinalParRi)
-      var fval = field.val
-      inc fval # skip tuple tag
-      let fx = getConstOrdinalValue(fval)
-      if not isNaN(fx):
-        var ferr = false
-        if srcIsUnsigned:
-          if not fx.isNegative:
-            let u = asUnsigned(fx, ferr)
-            if not ferr:
-              valsBuf.addUIntLit(u, info)
-        else:
-          let i = asSigned(fx, ferr)
-          if not ferr:
-            valsBuf.addIntLit(i, info)
-  if valsBuf.len == 0:
-    emitEvalEnumPanic(dest, info)
-  else:
-    dest.copyIntoKind CaseS, info:
-      dest.copyIntoKind ConvX, info:
-        dest.copyIntoKind (if srcIsUnsigned: UIntT else: IntT), info:
-          dest.addIntLit(64, info)
-        dest.addSymUse tmpSym, info
-      dest.copyIntoKind OfU, info:
-        dest.copyIntoKind RangesU, info:
-          dest.add valsBuf
-        dest.copyIntoKind StmtsS, info:
-          discard
-      dest.copyIntoKind ElseU, info:
-        dest.copyIntoKind StmtsS, info:
-          emitEvalEnumPanic(dest, info)
-  dest.addSymUse tmpSym, info
-  dest.addParRi()
-
 proc semConvArg(c: var SemContext; dest: var TokenBuf; destType: Cursor; arg: Item; info: NifLineInfo; beforeExpr: int) =
   const
     IntegralTypes = {FloatT, CharT, IntT, UIntT, BoolT, EnumT, HoleyEnumT, AnumT}
@@ -1109,14 +1024,9 @@ proc semConvArg(c: var SemContext; dest: var TokenBuf; destType: Cursor; arg: It
     # *into* a range still owes `lo <= value <= hi`, and that obligation is
     # discharged at the conversion site by the contract analysis
     # (`contracts_fir.checkRangeAssign`), not here.
-    if c.g.config.evaluating.len > 0 and
-        destBase.typeKind in {EnumT, HoleyEnumT, AnumT} and
-        not sameTrees(destBase, srcBase) and
-        not destBase.containsGenericParams and not srcBase.containsGenericParams:
-      emitEvalEnumRangeCheck(c, dest, destBase, srcType, srcBase, arg.n, info)
-    else:
-      # XXX Add hderef here somehow
-      dest.addSubtree arg.n
+    discard "ok"
+    # XXX Add hderef here somehow
+    dest.addSubtree arg.n
   elif isDistinct:
     var matchArg = Item(n: arg.n, typ: srcBase)
     var m = createMatch(addr c)

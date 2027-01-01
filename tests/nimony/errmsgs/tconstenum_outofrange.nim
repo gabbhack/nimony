@@ -15,12 +15,22 @@ type
     kA = 1
     kB = 2
 
+  Holey = enum
+    hA = 1
+    hB = 4
+    hC = 9
+
+  SubHoley = range[hA..hC]
+
   BadPtrEnum = enum
     bpeA = cast[pointer](1)
 
 const zeroConst = 0
 const ptrConst = cast[pointer](1)
+const enumConst = cast[Color](3)
 proc code[X: static[ZeroBased]](): int = ord(X)
+proc ptrCode[X: static[pointer]](): int = cast[int](X)
+proc typedPtrCode[X: static[ptr int]](): int = cast[int](X)
 func makeColor(n: int): Color = Color(n)
 func zeroVal(): int = 0
 
@@ -39,5 +49,9 @@ const badVar = block:
 const badFloat = block: Color(0.0)
 const badTrunc = block: Color(257)
 const badOtherEnum = Kind(cast[Color](0))
+const badSubHoleyDirect = ord(SubHoley(2))
+const badSubHoleyBlock = block: SubHoley(2)
 let badStaticPtr = code[ptrConst]()
 let badStaticPtrDirect = code[cast[pointer](1)]()
+let badStaticEnumAsPtr = ptrCode[enumConst]()
+let badStaticEnumAsTypedPtr = typedPtrCode[enumConst]()

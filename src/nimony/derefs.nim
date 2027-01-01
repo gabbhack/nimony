@@ -46,7 +46,7 @@ include ".." / lib / compat2
 
 import ".." / models / tags
 import ".." / hexer / lifter
-import nimony_model, programs, decls, typenav, sembasics, reporters, renderer, typeprops, vtables_frontend, semdata, builtintypes
+import nimony_model, programs, decls, typenav, sembasics, reporters, renderer, typeprops, vtables_frontend, semdata, builtintypes, xints, expreval
 
 type
   Expects = enum
@@ -117,6 +117,10 @@ type
       # stack of (`err`, `_e`) syms for synthesized ref-exception handlers; used to
       # rewrite bare `raise` into `exc = err; raise _e` so the original error code
       # is preserved when propagating past the handler.
+    evaluating: bool
+      ## true when checking an `exprexec` sub-compile (`--evaluating:`), so
+      ## runtime checked enum conversions get an inline membership guard.
+    bits: int
 
 proc takeTree(c: var Context; n: var Cursor) {.inline.} =
   c.dest.takeTree n
@@ -1432,10 +1436,14 @@ proc trLocal(c: var Context; n: var Cursor) =
       c.dest.addParRi()
     else:
       let e = if typ.typeKind in {OutT, MutT, LentT}: WantVarT else: WantT
+      let savedEval = c.evaluating
+      if kind == ConstY:
+        c.evaluating = false
       if c.r.inRoutine and kind in {GvarY, GletY, TvarY, TletY}:
         trRoutineGlobalInit c, name, n, e, typ
       else:
         trAsgnRhs c, name, n, e, typ
+      c.evaluating = savedEval
     when defined(debugSigmatch):
       if n.hasMore:
         let u = n.info
@@ -2279,6 +2287,120 @@ proc trStringConcatChain(c: var Context; n: var Cursor) =
   c.dest.addSymUse s, info
   c.dest.addParRi()
 
+proc skipRangeBase(t: TypeCursor): TypeCursor =
+  result = t
+  if result.typeKind == RangetypeT:
+    inc result
+    var isDist = false
+    result = skipDistinct(result, isDist)
+
+proc enumHasNegative(enumBody: Cursor): bool =
+  result = false
+  let dtk = enumBody.typeKind
+  var fields = enumBody
+  fields.peekInto:
+    skip fields, SkipType
+    if dtk == AnumT:
+      skip fields, AnyType
+    while fields.hasMore:
+      let field = takeLocal(fields, SkipFinalParRi)
+      var fval = field.val
+      inc fval # skip tuple tag
+      let fx = getConstOrdinalValue(fval)
+      if not isNaN(fx) and fx.isNegative:
+        return true
+
+proc enumBaseBits(enumBody: Cursor; bits: int): int =
+  result = bits
+  var baseType = enumBody
+  inc baseType
+  if baseType.typeKind in {IntT, UIntT}:
+    var b = baseType
+    inc b
+    if b.kind == IntLit and b.intVal > 0:
+      result = int(b.intVal)
+
+proc emitEvalEnumRangeCheck(c: var Context; destEnum, srcType, srcScalar, argN: Cursor;
+                            info: NifLineInfo) =
+  ## During `exprexec` sub-compilation, wraps a checked enum conversion operand
+  ## in an inline membership check so out-of-range `E(x)` still fails even
+  ## though `unravelEnum` preserves raw out-of-range bit patterns for `cast`.
+  let x = tryEvalOrdinal(c.bits, argN)
+  var matchedVal = default(Cursor)
+  if not isNaN(x) and matchEnumOrdinal(destEnum, x, c.bits, matchedVal):
+    c.dest.addSubtree argN
+    return
+  var srcIsUnsigned = srcScalar.typeKind == UIntT
+  var enumCastBits = 0
+  if srcScalar.typeKind in {EnumT, HoleyEnumT, AnumT}:
+    var enumBase = srcScalar
+    inc enumBase
+    if enumBase.typeKind == UIntT or not enumHasNegative(srcScalar):
+      srcIsUnsigned = true
+      enumCastBits = enumBaseBits(srcScalar, c.bits)
+  inc c.tmpCounter
+  let tmpSym = pool.symId("`ec." & $c.tmpCounter)
+  c.dest.addParLe(ExprX, info)
+  c.dest.copyIntoKind LetS, info:
+    c.dest.addSymDef(tmpSym, info)
+    c.dest.addDotToken()
+    c.dest.addDotToken()
+    c.dest.addSubtree srcType
+    c.dest.addSubtree argN
+  var valsBuf = createTokenBuf(8)
+  let dtk = destEnum.typeKind
+  var fields = destEnum
+  fields.peekInto:
+    skip fields, SkipType
+    if dtk == AnumT:
+      skip fields, AnyType
+    while fields.hasMore:
+      let field = takeLocal(fields, SkipFinalParRi)
+      var fval = field.val
+      inc fval # skip tuple tag
+      let fx = getConstOrdinalValue(fval)
+      if not isNaN(fx):
+        var ferr = false
+        if srcIsUnsigned:
+          if not fx.isNegative:
+            let u = asUnsigned(fx, ferr)
+            if not ferr:
+              valsBuf.addUIntLit(u, info)
+        else:
+          let i = asSigned(fx, ferr)
+          if not ferr:
+            valsBuf.addIntLit(i, info)
+  if valsBuf.len == 0:
+    c.dest.copyIntoKind CallS, info:
+      c.dest.addSymUse pool.symId("panic.0." & SystemModuleSuffix), info
+      c.dest.addStrLit "value out of range\n", info
+  else:
+    c.dest.copyIntoKind CaseS, info:
+      c.dest.copyIntoKind ConvX, info:
+        c.dest.copyIntoKind (if srcIsUnsigned: UIntT else: IntT), info:
+          c.dest.addIntLit(64, info)
+        if srcIsUnsigned and enumCastBits > 0:
+          # Signed-backed enums with high-bit unsigned members (e.g. `0x80000000'u32`
+          # stored in `int32`) must zero-extend at their storage width first.
+          c.dest.copyIntoKind CastX, info:
+            c.dest.copyIntoKind UIntT, info:
+              c.dest.addIntLit(enumCastBits, info)
+            c.dest.addSymUse tmpSym, info
+        else:
+          c.dest.addSymUse tmpSym, info
+      c.dest.copyIntoKind OfU, info:
+        c.dest.copyIntoKind RangesU, info:
+          c.dest.add valsBuf
+        c.dest.copyIntoKind StmtsS, info:
+          discard
+      c.dest.copyIntoKind ElseU, info:
+        c.dest.copyIntoKind StmtsS, info:
+          c.dest.copyIntoKind CallS, info:
+            c.dest.addSymUse pool.symId("panic.0." & SystemModuleSuffix), info
+            c.dest.addStrLit "value out of range\n", info
+  c.dest.addSymUse tmpSym, info
+  c.dest.addParRi()
+
 proc tr(c: var Context; n: var Cursor; e: Expects; expected: Cursor = default(Cursor)) =
   case n.kind
   of Symbol:
@@ -2367,10 +2489,26 @@ proc tr(c: var Context; n: var Cursor; e: Expects; expected: Cursor = default(Cu
       if n.exprKind == DupX: noteCopy(c, attachedDup, n)
       trSons c, n, WantT
     of HconvX, ConvX, CastX:
+      let convKind = n.exprKind
+      let info = n.info
       # `(conv T X)`: the target type is what a bare `nil` operand is.
       takeInto c.dest, n:
         let target = n
         takeTree c.dest, n # the type slot is a type, never an expression
+        if c.evaluating and convKind in {ConvX, HconvX} and n.hasMore:
+          var isDist = false
+          let destEnum = skipRangeBase(skipDistinct(target, isDist))
+          if destEnum.typeKind in {EnumT, HoleyEnumT, AnumT}:
+            let srcType = skipModifier(getType(c.typeCache, n))
+            var srcDist = false
+            let srcScalar = skipRangeBase(skipDistinct(srcType, srcDist))
+            if not sameTrees(destEnum, srcScalar) and
+                srcScalar.typeKind in {FloatT, CharT, IntT, UIntT, BoolT, EnumT, HoleyEnumT, AnumT}:
+              var argBuf = createTokenBuf(8)
+              swap c.dest, argBuf
+              tr c, n, WantT, target
+              swap c.dest, argBuf
+              emitEvalEnumRangeCheck(c, destEnum, srcType, srcScalar, beginRead(argBuf), info)
         while n.hasMore:
           tr c, n, WantT, target
     of DerefX:
@@ -2503,7 +2641,8 @@ proc addErrorPragmas(c: var Context) =
 proc injectDerefs*(n: Cursor; hooks: ref Table[SymId, HooksPerType];
                    classes: sink Classes;
                    lookedUp: sink HashSet[SymId];
-                   thisModuleSuffix: string; bits: int; cycles = false): TokenBuf =
+                   thisModuleSuffix: string; bits: int; cycles = false;
+                   evaluating = false): TokenBuf =
   ## `cycles`: the runtime collects cycles (`NifConfig.cycles`).
   ## `hooks`: the frontend hooks the lifter consults. A `{.cyclic.}` group
   ## hands every member the same table; anything else hands its own.
@@ -2515,7 +2654,9 @@ proc injectDerefs*(n: Cursor; hooks: ref Table[SymId, HooksPerType];
     thisModule: pool.strings.getOrIncl(thisModuleSuffix),
     classes: ensureMove(classes),
     lookedUp: ensureMove(lookedUp),
-    lifter: nil) # set below
+    lifter: nil, # set below
+    evaluating: evaluating,
+    bits: bits)
   c.errorCodeType = createTokenBuf(1)
   c.errorCodeType.addSymUse pool.symId(ErrorCodeName), NoLineInfo
   # the lifter shares the hook table: it reads it and caches forged hooks there
