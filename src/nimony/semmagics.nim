@@ -879,19 +879,20 @@ proc semAddr*(c: var SemContext; dest: var TokenBuf; it: var Item) =
     arg.n = it.n
     semExpr c, dest, arg
     it.n = arg.n
-    let a = cursorAt(dest, beforeArg)
+    var a = cursorAt(dest, beforeArg)
     # `UarrayT` admits internal-only aconstr literals such as
     # `(aconstr (uarray T) e1 …)` emitted by exprexec's ptr-to-nif rule;
     # `addr` then wraps them into a pointer that hexer's nifcgen hoists to
     # an anonymous module-level static. Users can't normally produce a
     # `UarrayT`-typed value (it's a size-unknown internal type), so this
     # arm doesn't widen the addr-of-literal surface for hand-written code.
-    if isAddressable(a) or arg.typ.typeKind in {MutT, LentT, UarrayT}:
-      discard
-    else:
+    let addressable = isAddressable(a) or arg.typ.typeKind in {MutT, LentT, UarrayT}
+    let errCode = if addressable: "" else: asNimCode(a)
+    endRead a
+    if not addressable:
       # the error keeps the operand: checking this `addr` again (a subscript
       # does) finds the error inside and does not wrap it a second time
-      c.buildErrAt dest, beforeArg, "invalid expression for `addr` operation: " & asNimCode(a)
+      c.buildErrAt dest, beforeArg, "invalid expression for `addr` operation: " & errCode
 
   var base = skipModifier(arg.typ)
   if base.typeKind in RoutineTypes - {ProctypeT, ItertypeT}:
@@ -904,16 +905,22 @@ proc semSizeof*(c: var SemContext; dest: var TokenBuf; it: var Item) =
   let beforeExpr = dest.len
   let expected = it.typ
   let info = it.n.info
-  var err = default(TypeError)
+  var hasErr = false
+  var errMsg = ""
   copyInto dest, it.n:
     # handle types
     let typeStart = dest.len
     semLocalTypeImpl c, dest, it.n, InLocalDecl
-    err = checkTypeAllowed(cursorAt(dest, typeStart), PosSizeof, ProcY)
-  if not cursorIsNil(err.bad):
+    var typeCur = cursorAt(dest, typeStart)
+    var err = checkTypeAllowed(typeCur, PosSizeof, ProcY)
+    hasErr = not cursorIsNil(err.bad)
+    if hasErr: errMsg = move err.msg
+    endRead err.bad
+    endRead typeCur
+  if hasErr:
     # a type class, `void`, `var T`, ...: no size (nimony-bugs-llms#750)
     dest.shrink beforeExpr
-    c.buildErr dest, info, err.msg
+    c.buildErr dest, info, errMsg
   it.typ = c.types.intType
   commonType c, dest, it, beforeExpr, expected
 
