@@ -89,7 +89,15 @@ proc getFalseValue(c: var EvalContext): Cursor =
     c.falseValue = cursorAt(buf, 0)
   result = c.falseValue
 
-func getConstOrdinalValue*(val: Cursor): xint =
+proc enumBase(t: Cursor): Cursor =
+  ## Keep the nominal type: a raw cast is a value only of its own enum.
+  var isDistinct = false
+  result = distinctBase(t, isDistinct)
+  let impl = toTypeImpl(result)
+  if impl.typeKind == RangetypeT:
+    result = distinctBase(impl.childCursor, isDistinct)
+
+proc getConstOrdinalValue*(val: Cursor): xint =
   case val.kind
   of CharLit:
     result = createXint val.uoperand
@@ -103,6 +111,15 @@ func getConstOrdinalValue*(val: Cursor): xint =
       result = createXint(0'i64)
     of TrueX:
       result = createXint(1'i64)
+    of SufX:
+      result = getConstOrdinalValue(val.childCursor)
+    of CastX:
+      var target = val.childCursor
+      if toTypeImpl(enumBase(target)).typeKind in {EnumT, HoleyEnumT, AnumT}:
+        skip target
+        result = getConstOrdinalValue(target)
+      else:
+        result = createNaN()
     else:
       result = createNaN()
   else:
@@ -975,12 +992,48 @@ proc operandBits(c: var EvalContext; n: Cursor): int =
   else:
     result = typeBits(toTypeImpl(exprType(c, n)), c.bits)
 
+iterator enumFields*(body: Cursor): Local =
+  var fields = sub(body)
+  skip fields # backing integer
+  if body.typeKind == AnumT: skip fields # owner
+  while fields.hasMore:
+    yield takeLocal(fields, SkipFinalParRi)
+
+proc enumField(body: Cursor; ordinal: xint; width = 0): Local =
+  ## Only a cast compares storage bits. A checked conversion compares ordinals.
+  let key = if width > 0: mask(ordinal, width) else: ordinal
+  for field in enumFields(body):
+    let value = getConstOrdinalValue(field.val.childCursor)
+    if (if width > 0: mask(value, width) else: value) == key:
+      return field
+  result = default(Local)
+
+proc checkedEnum(c: var EvalContext; body, val, origin: Cursor): Cursor =
+  let x = getConstOrdinalValue(val)
+  if x.isNaN:
+    cannotEval origin
+  else:
+    let field = enumField(body, x)
+    if field.kind == EfldY:
+      result = field.val.childCursor
+    else:
+      error "value out of range: " & asNimCode(origin), origin.info
+
 proc evalCast(c: var EvalContext; typ, val, opnd, nOrig: Cursor): Cursor =
   ## `opnd` is the operand before evaluation: a cast is a bit reinterpretation,
   ## so the widths on both sides matter, not only the values.
+  var val = val
+  if val.exprKind == CastX:
+    var srcTarget = val.childCursor
+    if toTypeImpl(enumBase(srcTarget)).typeKind in {EnumT, HoleyEnumT, AnumT}:
+      skip srcTarget
+      val = srcTarget
   var targetType = toTypeImpl(typ)
   while targetType.typeKind == DistinctT:
     targetType = toTypeImpl(targetType.childCursor)
+  if targetType.typeKind == RangetypeT:
+    let base = skipRangeBase(targetType)
+    if base.typeKind in {EnumT, HoleyEnumT, AnumT}: targetType = base
   let dtk = targetType.typeKind
   if dtk == FloatT:
     let tb = typeBits(targetType, c.bits)
@@ -1019,11 +1072,12 @@ proc evalCast(c: var EvalContext; typ, val, opnd, nOrig: Cursor): Cursor =
           result = intValue(c, cast[int64](bits), nOrig.info)
     else:
       var x = getConstOrdinalValue(val)
+      # A pointer constant keeps the cast containing its address. Enum casts
+      # have already been unwrapped above.
       let isAddress = val.exprKind == CastX
       if isAddress:
-        # a pointer constant `cast[ptr U](n)`: the address `n`, pointer-wide
         var address = val.childCursor
-        skip address # pointer type
+        skip address
         x = getConstOrdinalValue(address)
       if isNaN(x):
         cannotEval nOrig
@@ -1068,11 +1122,19 @@ proc evalCast(c: var EvalContext; typ, val, opnd, nOrig: Cursor): Cursor =
     else:
       result = boolValue(c, x != zero())
   elif dtk in {EnumT, HoleyEnumT, AnumT}:
-    let x = getConstOrdinalValue(val)
-    if isNaN(x):
-      cannotEval nOrig
+    let base = targetType.childCursor
+    let raw = evalCast(c, base, val, opnd, nOrig)
+    let x = getConstOrdinalValue(raw)
+    if x.isNaN: return raw
+    let field = enumField(targetType, x, typeBits(base, c.bits))
+    if field.kind == EfldY:
+      result = field.val.childCursor
     else:
-      result = val
+      var buf = createTokenBuf(6)
+      copyIntoKind buf, CastX, nOrig.info:
+        buf.addSubtree typ
+        buf.addSubtree raw
+      result = cursorAt(buf, 0)
   elif dtk in {PointerT, PtrT, RefT, CstringT}:
     if val.exprKind == NilX:
       result = val
@@ -1084,11 +1146,18 @@ proc evalCast(c: var EvalContext; typ, val, opnd, nOrig: Cursor): Cursor =
       result = nOrig
     elif dtk in {PointerT, PtrT} and (val.isIntLit or val.kind == UIntLit):
       # `cast[ptr U](32512)`: an address given as a number, kept as a cast
-      # of the folded number
+      # of the folded number. A narrow enum contributes only its own bits.
+      var addrVal = val
+      let srcBits = operandBits(c, opnd)
+      if srcBits > 0 and srcBits < c.bits and
+          toTypeImpl(enumBase(exprType(c, opnd))).typeKind in {EnumT, HoleyEnumT, AnumT}:
+        var err = false
+        let u = asUnsigned(mask(getConstOrdinalValue(val), srcBits), err)
+        if not err: addrVal = uintValue(c, u, nOrig.info)
       var buf = createTokenBuf(4)
       buf.addParLe(CastX, nOrig.info)
       buf.addSubtree typ
-      buf.addSubtree val
+      buf.addSubtree addrVal
       buf.addParRi()
       result = cursorAt(buf, 0)
     else:
@@ -1108,6 +1177,17 @@ proc truncFloat(c: var EvalContext; intType: Cursor; f: float64; n: Cursor): Cur
   else:
     cannotEval n
 
+proc unwrapRangeCastFromExec(n: Cursor): Cursor =
+  ## The serializer wraps an enum value in its range. A folded `cast[R](raw)`
+  ## already carries a literal and must keep its type.
+  result = default(Cursor)
+  if n.exprKind == CastX:
+    var inner = n.childCursor
+    var isDistinct = false
+    if skipDistinct(inner, isDistinct).typeKind == RangetypeT:
+      skip inner
+      if inner.kind notin {IntLit, UIntLit, CharLit}: result = inner
+
 proc evalImpl(c: var EvalContext; n: var Cursor): Cursor
 
 proc eval*(c: var EvalContext; n: var Cursor): Cursor =
@@ -1124,9 +1204,11 @@ proc eval*(c: var EvalContext; n: var Cursor): Cursor =
   of NeginfX: result = floatValue(c, -Inf, result.info)
   of NanX: result = floatValue(c, NaN, result.info)
   else:
-    if (result.kind == Symbol and not c.keepEnumFields) or result.exprKind in {ConvX, HconvX}:
-      # a sub-compile spells an enum value as its field, and a value of a
-      # range or distinct type as a conversion
+    if (result.kind == Symbol and not c.keepEnumFields) or
+        result.exprKind in {ConvX, HconvX} or
+        not cursorIsNil(unwrapRangeCastFromExec(result)):
+      # a sub-compile spells an enum value as its field, a distinct value as a
+      # conversion, and a range (or distinct range) value as a cast
       var value = result
       result = evalImpl(c, value)
 
@@ -1228,11 +1310,12 @@ proc evalImpl(c: var EvalContext; n: var Cursor): Cursor =
     of ConvX, HconvX:
       let nOrig = n
       var isDistinct = false
+      var targetSym = default(Cursor)
       var targetType = default(Cursor)
       var val = default(Cursor)
       n.into:
-        var typ = skipDistinct(n, isDistinct)
-        targetType = toTypeImpl(typ)
+        targetSym = distinctBase(n, isDistinct)
+        targetType = toTypeImpl(targetSym)
         skip n
         val = propagateError eval(c, n)
       if targetType.typeKind == CstringT and val.isStringLit:
@@ -1281,22 +1364,45 @@ proc evalImpl(c: var EvalContext; n: var Cursor): Cursor =
         else:
           result = boolValue(c, x != zero())
       elif targetType.typeKind in {EnumT, HoleyEnumT, AnumT}:
-        let x = getConstOrdinalValue(val)
-        if isNaN(x):
-          cannotEval nOrig
-        else:
-          result = val
+        if val.kind == Symbol:
+          let res = tryLoadSym(val.symId)
+          if res.status == LacksNothing and res.decl.symKind == EfldY:
+            let field = asLocal(res.decl)
+            if targetSym.isSymbol and field.typ.isSymbol and
+                pool.symSameEntity(field.typ.symId, targetSym.symId):
+              return val
+            var fval = field.val
+            inc fval # skip tuple tag
+            val = fval
+        if val.exprKind == CastX:
+          let valBase = enumBase(val.childCursor)
+          if targetSym.isSymbol and valBase.isSymbol and
+              pool.symSameEntity(valBase.symId, targetSym.symId):
+            # Distinct wrap/unwrap (`D(cast[E](0))`, `E(d)`), range widening
+            # (`E(cast[SubE](0))`), or identity conversion of the same enum
+            # preserves the raw bit pattern.
+            return val
+        result = checkedEnum(c, targetType, val, nOrig)
       elif targetType.typeKind == RangetypeT:
+        if val.exprKind == CastX:
+          var valDist = false
+          if sameTrees(skipDistinct(val.childCursor, valDist), targetType):
+            # Unwrapping `distinct R` back to `R` (`R(cast[D](0))`) or an
+            # identity conversion of the same range preserves the bit pattern.
+            return val
         # a range value is spelled as a literal of the range's base type
         var bound = targetType.childCursor
+        let rangeBase = toTypeImpl(bound)
         if val.kind == FloatLit:
-          val = propagateError truncFloat(c, toTypeImpl(bound), val.floatVal, nOrig)
+          val = propagateError truncFloat(c, rangeBase, val.floatVal, nOrig)
         skip bound # base type
         let x = getConstOrdinalValue(val)
         let lo = getConstOrdinalValue(bound)
         skip bound
         if isNaN(x) or isNaN(lo): cannotEval nOrig
         elif x < lo or getConstOrdinalValue(bound) < x: error "value out of range: " & asNimCode(nOrig), nOrig.info
+        elif rangeBase.typeKind in {EnumT, HoleyEnumT, AnumT}:
+          result = checkedEnum(c, rangeBase, val, nOrig)
         else: result = val
       elif targetType.typeKind in {TupleT, ArrayT, SetT, ObjectT}:
         # the value keeps its shape (`string` and `seq` are objects):
@@ -1788,25 +1894,11 @@ proc annotateOrdinal(buf: var TokenBuf; typ: var Cursor; n: Cursor; err: var boo
       if not err:
         buf.addCharLit(char(val), n.info)
   of EnumT, HoleyEnumT, AnumT:
-    # finds the field sym but could also generate a conversion
-    let decl = asEnumDecl(typ)
-    var fields = decl.body
-    err = true
-    fields.into:
-      skip fields, SkipType
-      if decl.kind == AnumT:
-        skip fields, AnyType
-      var done = false
-      while fields.hasMore and not done:
-        let field = takeLocal(fields, SkipFinalParRi)
-        var val = field.val
-        inc val # skip tuple tag
-        let x = getConstOrdinalValue(val)
-        if ordinal == x:
-          err = false
-          buf.addSymUse(field.name.symId, n.info)
-          done = true
-      while fields.hasMore: skip fields  # mop-up so into closes cleanly
+    let field = enumField(typ, ordinal)
+    if field.kind == EfldY:
+      buf.addSymUse(field.name.symId, n.info)
+    else:
+      err = true
   else:
     err = true
 
@@ -1853,10 +1945,14 @@ proc annotateConstantType*(buf: var TokenBuf; typ, n: Cursor) =
         buf.addSymUse(sym, n.info)
         inc opened
         # a value computed by compile-time execution arrives as a `conv`
-        # to the distinct type (#2926); the `dconv` above replaces it
-        if n.isTagLit and n.exprKind in {ConvX, HconvX}:
+        # to the distinct type (#2926), or a `cast` for `distinct range[...]`
+        if n.isTagLit and n.exprKind in {ConvX, HconvX, DconvX}:
           inc n
           skip n # type
+        else:
+          let unwrapped = unwrapRangeCastFromExec(n)
+          if not cursorIsNil(unwrapped):
+            n = unwrapped
         typ = decl.body
         inc typ # distinct tag
         continue
@@ -1868,11 +1964,15 @@ proc annotateConstantType*(buf: var TokenBuf; typ, n: Cursor) =
   if typ.typeKind == RangetypeT:
     # a range constant is spelled as a literal of the range's base type
     # (case labels need a literal); a value computed by compile-time
-    # execution arrives as a `conv` to the range
+    # execution arrives as a `conv` or `cast` to the range
     var val = n
     if n.isTagLit and n.exprKind in {ConvX, HconvX}:
       inc val
       skip val # type
+    else:
+      let unwrapped = unwrapRangeCastFromExec(n)
+      if not cursorIsNil(unwrapped):
+        val = unwrapped
     annotateConstantType(buf, typ.childCursor, val)
     while opened > 0:
       buf.addParRi()
@@ -1988,11 +2088,29 @@ proc annotateConstantType*(buf: var TokenBuf; typ, n: Cursor) =
     of CastX:
       # `cast[ptr U](addr X)` keeps its cast wrapper through eval; the
       # cast carries the user-declared pointer type that codegen needs.
-      # Validate that we're slotting it into a pointer-typed const and
-      # pass the whole expression through.
+      # `cast[Enum](rawInt)` preserves out-of-range enum bit patterns (from
+      # explicit `cast[E](raw)` or `exprexec.unravelEnum` on dead container
+      # slots), annotating the inner integer to the enum's underlying width.
       case typ.typeKind
       of PtrT, PointerT:
-        buf.addSubtree n
+        var slot = n.childCursor
+        var castIsDistinct = false
+        if skipDistinct(slot, castIsDistinct).typeKind in {PtrT, PointerT}:
+          buf.addSubtree n
+        else:
+          err = true
+      of EnumT, HoleyEnumT, AnumT:
+        var val = n.childCursor
+        let castBase = enumBase(val)
+        if not cursorIsNil(symType) and castBase.isSymbol and
+            pool.symSameEntity(castBase.symId, symType.symId):
+          skip val
+          var base = typ.childCursor
+          copyIntoKind buf, CastX, n.info:
+            buf.addSubtree symType
+            annotateOrdinal(buf, base, val, err)
+        else:
+          err = true
       else: err = true
     of NanX, InfX, NeginfX:
       if typ.typeKind == FloatT:
@@ -2125,20 +2243,11 @@ type
 
 proc enumBounds*(n: Cursor): Bounds =
   assert n.typeKind in {EnumT, HoleyEnumT, AnumT}
-  var n = n
-  let kind = n.typeKind
   result = Bounds(lo: createNaN(), hi: createNaN())
-  n.into:
-    skip n # Basetype
-    if kind == AnumT:
-      skip n # owner object type sym (or dot)
-    while n.hasMore:
-      let enumField = takeLocal(n, SkipFinalParRi)
-      var val = enumField.val
-      inc val # skip tuple tag
-      let x = evalOrdinal(nil, val)
-      if isNaN(result.lo) or x < result.lo: result.lo = x
-      if isNaN(result.hi) or x > result.hi: result.hi = x
+  for field in enumFields(n):
+    let x = evalOrdinal(nil, field.val.childCursor)
+    if isNaN(result.lo) or x < result.lo: result.lo = x
+    if isNaN(result.hi) or x > result.hi: result.hi = x
 
 func div8Roundup(a: int64): int64 =
   if (a and 7) == 0:

@@ -1185,6 +1185,136 @@ proc trFloatArith(c: var Context; dest: var TokenBuf; n: var Cursor) =
   trSons(c, dest, n)
   tryFoldFloatExpr(dest, start, c.bits)
 
+proc enumCheckFailed(dest: var TokenBuf; info: NifLineInfo) =
+  copyIntoKind dest, CallS, info:
+    dest.addSymUse pool.symId("panic.0." & SystemModuleSuffix), info
+    dest.addStrLit "value out of range\n", info
+
+proc addOrdinal(dest: var TokenBuf; x: xint; unsigned: bool; info: NifLineInfo) =
+  var err = false
+  if unsigned: dest.addUIntLit(asUnsigned(x, err), info)
+  else: dest.addIntLit(asSigned(x, err), info)
+  assert not err
+
+proc checkDenseEnum(c: var Context; dest: var TokenBuf; target, wide: Cursor;
+                    arg: TokenBuf; bounds: Bounds; info: NifLineInfo) =
+  # Keep the original width until after both comparisons: E(257) can
+  # otherwise become E(1) even if the caller only observes ord(E(257)).
+  var pre = createTokenBuf(32)
+  let tmp = declareTemp(c, pre, wide, info)
+  pre.add arg
+  pre.addParRi()
+  openIf pre, info
+  copyIntoKind pre, OrX, info:
+    addTypedOp pre, LtX, wide, info:
+      pre.addSymUse tmp, info
+      pre.addOrdinal bounds.lo, wide.typeKind == UIntT, info
+    addTypedOp pre, LtX, wide, info:
+      pre.addOrdinal bounds.hi, wide.typeKind == UIntT, info
+      pre.addSymUse tmp, info
+  openIfBody pre, info
+  enumCheckFailed pre, info
+  closeIf pre
+  c.pre.add pre
+  addTypedOp dest, ConvX, target, info:
+    dest.addSymUse tmp, info
+
+proc checkEnumFields(c: var Context; dest: var TokenBuf; target, body, src: Cursor;
+                     arg: TokenBuf; bounds: Bounds; info: NifLineInfo) =
+  # An enum's declared ordinal can differ from its storage value, e.g.
+  # 0x80000000'u32 in an int32. Only these exceptions need a lookup.
+  var exceptions = default(Table[uint64, xint])
+  let fromEnum = src.typeKind in {EnumT, HoleyEnumT, AnumT}
+  var width = 64
+  var signed = src.typeKind != UIntT
+  var err = false
+  if fromEnum:
+    width = int(src.childCursor.childCursor.intVal)
+    signed = src.childCursor.typeKind == IntT
+    for field in enumFields(src):
+      let x = getConstOrdinalValue(field.val.childCursor)
+      if mask(x, width, signed) != x:
+        exceptions[asUnsigned(mask(x, width), err)] = x
+  var pre = createTokenBuf(12)
+  let tmp = declareTemp(c, pre, target, info)
+  pre.addDotToken()
+  pre.addParRi()
+  var arms = createTokenBuf(32)
+  for field in enumFields(body):
+    let x = getConstOrdinalValue(field.val.childCursor)
+    if not bounds.lo.isNaN and (x < bounds.lo or bounds.hi < x): continue
+    let key = mask(x, width)
+    let ordinal = exceptions.getOrDefault(asUnsigned(key, err), mask(x, width, signed))
+    if ordinal != x: continue
+    copyIntoKind arms, OfU, info:
+      copyIntoKind arms, RangesU, info:
+        if fromEnum: arms.addOrdinal key, true, info
+        else: arms.addOrdinal x, not signed, info
+      copyIntoKind arms, ScopeS, info:
+        copyIntoKind arms, AsgnS, info:
+          arms.addSymUse tmp, info
+          arms.addSymUse field.name.symId, info
+  c.pre.add pre
+  if arms.len == 0:
+    # No field can be reached (e.g. unsigned input and all fields negative).
+    copyIntoKind c.pre, DiscardS, info:
+      c.pre.add arg
+    enumCheckFailed c.pre, info
+  else:
+    copyIntoKind c.pre, CaseS, info:
+      c.pre.add arg
+      c.pre.add arms
+      copyIntoKind c.pre, ElseU, info:
+        copyIntoKind c.pre, ScopeS, info:
+          enumCheckFailed c.pre, info
+  dest.addSymUse tmp, info
+
+proc trEvalEnumConv(c: var Context; dest: var TokenBuf; n: var Cursor): bool =
+  ## The serializer cannot tell a checked conversion from a raw cast. Check
+  ## the former where it executes, before the conversion loses information.
+  var operand = sub(n)
+  let target = operand
+  var isDistinct = false
+  let base = skipDistinct(target, isDistinct)
+  let body = skipRangeBase(base)
+  if body.typeKind notin {EnumT, HoleyEnumT, AnumT}: return false
+  skip operand
+  let source = skipDistinct(getType(c.typeCache, operand), isDistinct)
+  let src = skipRangeBase(source)
+  # Wrapping or unwrapping a distinct and widening to the base enum preserve
+  # the value. Narrowing to a subrange still owes both bounds and membership.
+  if sameTrees(base, if base.typeKind == RangetypeT: source else: src): return false
+  let fromEnum = src.typeKind in {EnumT, HoleyEnumT, AnumT}
+  if not fromEnum and src.typeKind notin {IntT, UIntT, CharT, BoolT, FloatT}: return false
+  let info = n.info
+  let unsigned = fromEnum or src.typeKind == UIntT
+  let wide = if unsigned: c.typeCache.builtins.uint64Type else: c.typeCache.builtins.int64Type
+  var arg = createTokenBuf(16)
+  addTypedOp arg, ConvX, wide, info:
+    if fromEnum:
+      addUIntTypedOp arg, CastX, int(src.childCursor.childCursor.intVal), info:
+        tr(c, arg, operand)
+    else:
+      tr(c, arg, operand)
+  var bounds = Bounds(lo: createNaN(), hi: createNaN())
+  let dense = not fromEnum and body.typeKind != HoleyEnumT
+  if base.typeKind == RangetypeT:
+    var lo = base.childCursor
+    skip lo
+    bounds.lo = getConstOrdinalValue(lo)
+    skip lo
+    bounds.hi = getConstOrdinalValue(lo)
+  elif dense:
+    bounds = enumBounds(body)
+  if dense and not bounds.lo.isNaN and
+      mask(bounds.lo, 64, not unsigned) == bounds.lo and
+      mask(bounds.hi, 64, not unsigned) == bounds.hi:
+    checkDenseEnum c, dest, target, wide, arg, bounds, info
+  else:
+    checkEnumFields c, dest, target, body, src, arg, bounds, info
+  skip n
+  result = true
+
 proc trDivMod(c: var Context; dest: var TokenBuf; n: var Cursor) =
   ## An integer divisor owes `!= 0`. Unless the prover discharged that (a
   ## trailing `.`, `contracts_fir.analyseDivMod`, which goes no further than
@@ -1768,6 +1898,9 @@ proc tr(c: var Context; dest: var TokenBuf; n: var Cursor; isTopScope = false) =
         trFloatArith(c, dest, n)
     of AddX, SubX, MulX, NegX, LeX, LtX:
       trFloatArith(c, dest, n)
+    of ConvX, HconvX:
+      if EvalEnumCheck notin c.activeChecks or not trEvalEnumConv(c, dest, n):
+        trSons(c, dest, n)
     of DivX, ModX:
       trDivMod(c, dest, n)
     of SuccX, PredX:
@@ -1786,7 +1919,7 @@ proc tr(c: var Context; dest: var TokenBuf; n: var Cursor; isTopScope = false) =
         BitnotX, CastX,
         CchoiceX, OchoiceX, PragmaxX, QuotedX, HderefX,
         HaddrX, NewrefX, NewobjX, TupX, TupconstrX, TabconstrX,
-        AshrX, BaseobjX, DconvX, HconvX, ConvX,
+        AshrX, BaseobjX, DconvX,
         CompilesX, StaticX, DeclaredX, DefinedX, ProccallX,
         AstToStrX, BindSymX, BindSymNameX, InstanceofX, HighX, LowX, UnpackX,
         FieldsX, FieldpairsX, IsmainmoduleX, InstantiationinfoX,

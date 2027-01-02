@@ -590,7 +590,7 @@ proc unravelSet(c: var SynthesizeSerializerCtx; orig: TypeCursor; param: TokenBu
   declareIndexVar c, indexVar, asSigned(first, err)
   # the element is our int indexVar, converted back to the set's base type
   var indexVarAsBuf = createTokenBuf(4)
-  copyIntoKind indexVarAsBuf, ConvX, c.info:
+  copyIntoKind indexVarAsBuf, CastX, c.info:
     indexVarAsBuf.addSubtree baseType
     indexVarAsBuf.addSymUse indexVar, c.info
 
@@ -609,23 +609,29 @@ proc unravelSet(c: var SynthesizeSerializerCtx; orig: TypeCursor; param: TokenBu
       incIndexVar c, indexVar
   genParRiCall c
 
-proc unravelEnum(c: var SynthesizeSerializerCtx; orig: TypeCursor; param: TokenBuf) =
+proc unravelEnum(c: var SynthesizeSerializerCtx; orig, typ: TypeCursor; param: TokenBuf) =
   c.dest.addParLe CaseS, c.info
   c.dest.add param
-  var enumDecl = orig
-  enumDecl.into:  # (enum baseType field1 field2 …)
-    skip enumDecl, SkipType  # base type
-    if orig.typeKind == AnumT:
-      skip enumDecl  # owner object type sym (or dot)
-    while enumDecl.hasMore:
-      let enumDeclInfo = enumDecl.info
-      c.dest.copyIntoKind OfU, enumDeclInfo:
-        c.dest.copyIntoKind RangesU, enumDeclInfo:
-          let enumField = takeLocal(enumDecl, SkipFinalParRi)
-          let esym = enumField.name.symId
-          c.dest.addSymUse esym, enumDeclInfo
-        c.dest.copyIntoKind StmtsS, enumDeclInfo:
-          genStringCall(c, "writeNifSymbol", pool.symString(esym))
+  for field in enumFields(typ):
+    let esym = field.name.symId
+    c.dest.copyIntoKind OfU, field.name.info:
+      c.dest.copyIntoKind RangesU, field.name.info:
+        c.dest.addSymUse esym, field.name.info
+      c.dest.copyIntoKind StmtsS, field.name.info:
+        genStringCall(c, "writeNifSymbol", pool.symString(esym))
+  # A raw cast or a dead container slot can have no matching enum field.
+  # Emit one value even then, or the next element takes its place.
+  let baseType = typ.childCursor
+  c.dest.copyIntoKind ElseU, c.info:
+    c.dest.copyIntoKind StmtsS, c.info:
+      genStringCall(c, "writeNifParLe", "cast")
+      genTypeCall(c, orig)
+      var baseArg = createTokenBuf(8)
+      copyIntoKind baseArg, CastX, c.info:
+        baseArg.addSubtree baseType
+        copyTree baseArg, param
+      entryPoint(c, baseType, readonlyCursorAt(baseArg, 0))
+      genParRiCall c
   c.dest.addParRi() # case
 
 proc primitiveCall(c: var SynthesizeSerializerCtx; name: string; arg: Cursor) =
@@ -644,8 +650,12 @@ proc entryPoint(c: var SynthesizeSerializerCtx; orig: TypeCursor; arg: Cursor) =
   let typ = toTypeImpl orig
   case typ.typeKind
   of DistinctT, RangetypeT:
-    # do not lose the type:
-    genStringCall(c, "writeNifParLe", "conv")
+    # Preserve the raw bits of enum subranges, including dead slots.
+    var isDist = false
+    let base = skipDistinct(orig, isDist)
+    let enumRange = base.typeKind == RangetypeT and
+      skipRangeBase(base).typeKind in {EnumT, HoleyEnumT, AnumT}
+    genStringCall(c, "writeNifParLe", if enumRange: "cast" else: "conv")
     # we simply generate the type as a raw string:
     genTypeCall(c, orig)
     let baseType = typ.childCursor
@@ -653,7 +663,7 @@ proc entryPoint(c: var SynthesizeSerializerCtx; orig: TypeCursor; arg: Cursor) =
       # the serializers only accept the base type and a distinct type does
       # not convert to it implicitly, so unwrap `arg` (#2926):
       var baseArg = createTokenBuf(8)
-      copyIntoKind baseArg, ConvX, c.info:
+      copyIntoKind baseArg, (if enumRange: CastX else: ConvX), c.info:
         baseArg.addSubtree baseType
         baseArg.addSubtree arg
       entryPoint(c, baseType, readonlyCursorAt(baseArg, 0))
@@ -712,7 +722,7 @@ proc unravel(c: var SynthesizeSerializerCtx; orig: TypeCursor; param: TokenBuf) 
   of IT, UT, FT, CT, BoolT, DistinctT, RangetypeT:
     entryPoint(c, typ, readonlyCursorAt(param, 0))
   of EnumT, OnumT, AnumT:
-    unravelEnum c, typ, param
+    unravelEnum c, orig, typ, param
   of SetT:
     unravelSet c, typ, param
   of NoType, ErrT, AtT, AndT, OrT, NotT, ProcT, FuncT, IteratorT, ConverterT, MethodT, MacroT, TemplateT,
