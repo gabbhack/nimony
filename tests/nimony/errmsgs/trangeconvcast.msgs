@@ -1,1 +1,0 @@
-tests/nimony/errmsgs/trangeconvcast.nim(5, 11) Error: value out of range: 4 notin 1..3 [pass --verbose for the Final IR]

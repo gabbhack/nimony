@@ -1,57 +1,67 @@
 tests/nimony/errmsgs/tconstenum_outofrange.nim(26, 12) Error: expected constant integer value but got: cast[pointer not nil](1)
-tests/nimony/errmsgs/tconstenum_outofrange.nim(37, 37) Error: cannot evaluate expression at compile time: cast[pointer not nil](-1) == cast[pointer not nil](18446744073709551615'u64)
-tests/nimony/errmsgs/tconstenum_outofrange.nim(38, 24) Error: value out of range: Color(0)
-tests/nimony/errmsgs/tconstenum_outofrange.nim(39, 28) Error: value out of range: Color(sizeof(uint32))
-tests/nimony/errmsgs/tconstenum_outofrange.nim(40, 28) Error: value out of range: Color(zeroVal())
-tests/nimony/errmsgs/tconstenum_outofrange.nim(41, 18) Error: cannot evaluate expression at compile time: block: Color(0)
+tests/nimony/errmsgs/tconstenum_outofrange.nim(37, 24) Error: value out of range: Color(0)
+tests/nimony/errmsgs/tconstenum_outofrange.nim(38, 28) Error: value out of range: Color(sizeof(uint32))
+tests/nimony/errmsgs/tconstenum_outofrange.nim(39, 28) Error: value out of range: Color(zeroVal())
+tests/nimony/errmsgs/tconstenum_outofrange.nim(40, 18) Error: cannot evaluate expression at compile time: block: Color(0)
 
 value out of range
-tests/nimony/errmsgs/tconstenum_outofrange.nim(42, 21) Error: cannot evaluate expression at compile time: block: Color(zeroConst)
+tests/nimony/errmsgs/tconstenum_outofrange.nim(41, 21) Error: cannot evaluate expression at compile time: block: Color(zeroConst)
 
 value out of range
-tests/nimony/errmsgs/tconstenum_outofrange.nim(43, 22) Error: cannot evaluate expression at compile time: block: Color(sizeof(uint32))
+tests/nimony/errmsgs/tconstenum_outofrange.nim(42, 22) Error: cannot evaluate expression at compile time: block: Color(sizeof(uint32))
 
 value out of range
-tests/nimony/errmsgs/tconstenum_outofrange.nim(44, 22) Error: cannot evaluate expression at compile time: block: Color(zeroVal())
+tests/nimony/errmsgs/tconstenum_outofrange.nim(43, 22) Error: cannot evaluate expression at compile time: block: Color(zeroVal())
 
 value out of range
-tests/nimony/errmsgs/tconstenum_outofrange.nim(45, 26) Error: cannot evaluate expression at compile time: makeColor(0)
+tests/nimony/errmsgs/tconstenum_outofrange.nim(44, 26) Error: cannot evaluate expression at compile time: makeColor(0)
 
 value out of range
-tests/nimony/errmsgs/tconstenum_outofrange.nim(46, 16) Error: cannot evaluate expression at compile time: block: (var k: int64 = 0; Color(k))
+tests/nimony/errmsgs/tconstenum_outofrange.nim(45, 16) Error: cannot evaluate expression at compile time: block: (var k: int64 = 0; Color(k))
 
 value out of range
-tests/nimony/errmsgs/tconstenum_outofrange.nim(49, 18) Error: cannot evaluate expression at compile time: block: Color(0.0)
+tests/nimony/errmsgs/tconstenum_outofrange.nim(48, 18) Error: cannot evaluate expression at compile time: block: Color(0.0)
 
 value out of range
-tests/nimony/errmsgs/tconstenum_outofrange.nim(50, 18) Error: cannot evaluate expression at compile time: block: Color(257)
+tests/nimony/errmsgs/tconstenum_outofrange.nim(49, 18) Error: cannot evaluate expression at compile time: block: Color(257)
 
 value out of range
-tests/nimony/errmsgs/tconstenum_outofrange.nim(51, 26) Error: value out of range: Kind(cast[Color](0))
-tests/nimony/errmsgs/tconstenum_outofrange.nim(52, 39) Error: value out of range: 1..9(2)
-tests/nimony/errmsgs/tconstenum_outofrange.nim(53, 26) Error: cannot evaluate expression at compile time: block: 1..9(2)
+tests/nimony/errmsgs/tconstenum_outofrange.nim(50, 26) Error: value out of range: Kind(cast[Color](0))
+tests/nimony/errmsgs/tconstenum_outofrange.nim(51, 39) Error: value out of range: 1..9(2)
+tests/nimony/errmsgs/tconstenum_outofrange.nim(52, 26) Error: cannot evaluate expression at compile time: block: 1..9(2)
 
 value out of range
-tests/nimony/errmsgs/tconstenum_outofrange.nim(54, 39) Error: value out of range: 1..9(cast[Holey](2))
-tests/nimony/errmsgs/tconstenum_outofrange.nim(55, 30) Error: cannot evaluate expression at compile time: block: 1..9(cast[Holey](2))
+tests/nimony/errmsgs/tconstenum_outofrange.nim(53, 39) Error: value out of range: 1..9(cast[Holey](2))
+tests/nimony/errmsgs/tconstenum_outofrange.nim(54, 30) Error: cannot evaluate expression at compile time: block: 1..9(cast[Holey](2))
 
 value out of range
-tests/nimony/errmsgs/tconstenum_outofrange.nim(56, 28) Error: cannot evaluate expression at compile time: block: (var h: Holey = cast[Holey](2); if hA <= h and h <= hC: 1..9(h)
+tests/nimony/errmsgs/tconstenum_outofrange.nim(55, 28) Error: cannot evaluate expression at compile time: block: (var h: Holey = cast[Holey](2); if hA <= h and h <= hC: 1..9(h)
 else: 1..9(hA))
 
 value out of range
-tests/nimony/errmsgs/tconstenum_outofrange.nim(60, 40) Error: value out of range: 1..3(cast[int64](4'u64))
-tests/nimony/errmsgs/tconstenum_outofrange.nim(61, 34) Error: Type mismatch at [position]
+tests/nimony/errmsgs/tconstenum_outofrange.nim(60, 29) Error: cannot evaluate expression at compile time: asOrdinal(257)
+
+value out of range
+tests/nimony/errmsgs/tconstenum_outofrange.nim(62, 34) Error: Type mismatch at [position]
 code()
 [1] ptrConst does not match constraint ZeroBased (declared in tests/nimony/errmsgs/tconstenum_outofrange.nim(31, 1))
-tests/nimony/errmsgs/tconstenum_outofrange.nim(62, 48) Error: Type mismatch at [position]
+tests/nimony/errmsgs/tconstenum_outofrange.nim(63, 48) Error: Type mismatch at [position]
 code()
 [1] (cast
  (pointer
   (notnil))1) does not match constraint ZeroBased (declared in tests/nimony/errmsgs/tconstenum_outofrange.nim(31, 1))
-tests/nimony/errmsgs/tconstenum_outofrange.nim(63, 44) Error: Type mismatch at [position]
+tests/nimony/errmsgs/tconstenum_outofrange.nim(64, 44) Error: Type mismatch at [position]
 ptrCode()
 [1] enumConst does not match constraint pointer not nil (declared in tests/nimony/errmsgs/tconstenum_outofrange.nim(32, 1))
-tests/nimony/errmsgs/tconstenum_outofrange.nim(64, 54) Error: Type mismatch at [position]
+tests/nimony/errmsgs/tconstenum_outofrange.nim(65, 54) Error: Type mismatch at [position]
 typedPtrCode()
 [1] enumConst does not match constraint ptr int64 not nil (declared in tests/nimony/errmsgs/tconstenum_outofrange.nim(33, 1))
+tests/nimony/errmsgs/tconstenum_outofrange.nim(71, 25) Error: cannot evaluate expression at compile time: invert(cast[BranchCond](2))
+
+value out of range
+tests/nimony/errmsgs/tconstenum_outofrange.nim(79, 24) Error: cannot evaluate expression at compile time: convert(highBit)
+
+value out of range
+tests/nimony/errmsgs/tconstenum_outofrange.nim(80, 33) Error: cannot evaluate expression at compile time: fromUnsigned(18446744073709551615'u64)
+
+value out of range

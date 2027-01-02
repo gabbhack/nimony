@@ -10,6 +10,7 @@ type
   CheckMode* = enum
     BoundCheck
     RangeCheck
+    EvalEnumCheck  ## Checked enum conversions in the const evaluator.
 
   ModuleFlag* = enum
     IsSystem, IsMain, SkipSystem
@@ -20,7 +21,8 @@ const
 const
   shortcuts: array[CheckMode, char] = [
     BoundCheck: 'b',
-    RangeCheck: 'r'
+    RangeCheck: 'r',
+    EvalEnumCheck: 'e'
   ]
 
 func genFlags*(s: set[CheckMode]): string =

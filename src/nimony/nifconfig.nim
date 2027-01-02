@@ -214,8 +214,8 @@ type
                          # (`deps.addFrontendKey`).
     evaluating*: HashSet[string] # --evaluating: the modules whose compile-time
                                  # evaluation this build is for (`semos.runEval`);
-                                 # what is built does not depend on it, so it is
-                                 # no part of the cache memos (`deps.addFrontendKey`)
+                                 # checkFlags keys evaluator builds separately,
+                                 # independent of which modules are waiting
     evaluated*: seq[string] # --evaluated: the nimcaches of the builds waiting
                             # for this one, whose finished evaluations it can
                             # take (`semos.reuseEval`); like `evaluating` no

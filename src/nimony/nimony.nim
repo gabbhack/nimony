@@ -449,6 +449,9 @@ proc compileProgram(c: var CmdOptions) =
     c.hostCommandLineArgs.add opt
   # Forward the active check modes to the hexer code generator too (nifcgen
   # injects bound/range-check calls); without this it always used DefaultSettings.
+  # The evaluator also checks enum membership before narrowing. Its imports
+  # must use the same checks: checkFlags participates in the stdlib cache key.
+  if c.config.evaluating.len > 0: c.checkModes.incl EvalEnumCheck
   c.config.checkFlags = genFlags(c.checkModes)
 
   # The libc-free stdlib is the default for every backend: the native allocator

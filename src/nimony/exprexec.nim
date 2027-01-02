@@ -612,25 +612,16 @@ proc unravelSet(c: var SynthesizeSerializerCtx; orig: TypeCursor; param: TokenBu
 proc unravelEnum(c: var SynthesizeSerializerCtx; orig, typ: TypeCursor; param: TokenBuf) =
   c.dest.addParLe CaseS, c.info
   c.dest.add param
-  var enumDecl = typ
-  var baseType: Cursor
-  enumDecl.into:  # (enum baseType field1 field2 …)
-    baseType = enumDecl
-    skip enumDecl, SkipType  # base type
-    if typ.typeKind == AnumT:
-      skip enumDecl  # owner object type sym (or dot)
-    while enumDecl.hasMore:
-      let enumDeclInfo = enumDecl.info
-      c.dest.copyIntoKind OfU, enumDeclInfo:
-        c.dest.copyIntoKind RangesU, enumDeclInfo:
-          let enumField = takeLocal(enumDecl, SkipFinalParRi)
-          let esym = enumField.name.symId
-          c.dest.addSymUse esym, enumDeclInfo
-        c.dest.copyIntoKind StmtsS, enumDeclInfo:
-          genStringCall(c, "writeNifSymbol", pool.symString(esym))
-  # Out-of-range raw enum bit patterns (e.g. `cast[E](0)`, holey enum gaps,
-  # or dead slots of a non-zero-based enum in `Deque`/`array`) must still emit
-  # one value so arrays/tuples keep their arity and `(kv ...)` fields stay valid.
+  for field in enumFields(typ):
+    let esym = field.name.symId
+    c.dest.copyIntoKind OfU, field.name.info:
+      c.dest.copyIntoKind RangesU, field.name.info:
+        c.dest.addSymUse esym, field.name.info
+      c.dest.copyIntoKind StmtsS, field.name.info:
+        genStringCall(c, "writeNifSymbol", pool.symString(esym))
+  # A raw cast or a dead container slot can have no matching enum field.
+  # Emit one value even then, or the next element takes its place.
+  let baseType = typ.childCursor
   c.dest.copyIntoKind ElseU, c.info:
     c.dest.copyIntoKind StmtsS, c.info:
       genStringCall(c, "writeNifParLe", "cast")
@@ -659,23 +650,20 @@ proc entryPoint(c: var SynthesizeSerializerCtx; orig: TypeCursor; arg: Cursor) =
   let typ = toTypeImpl orig
   case typ.typeKind
   of DistinctT, RangetypeT:
-    # do not lose the type (`range` and `distinct` over `range` use `cast`
-    # so out-of-range values from `cast[SubRange](raw)` or dead container
-    # slots survive re-evaluation without triggering range checks):
+    # Preserve the raw bits of enum subranges, including dead slots.
     var isDist = false
-    let underIsRange = skipDistinct(orig, isDist).typeKind == RangetypeT
-    genStringCall(c, "writeNifParLe",
-      if underIsRange: "cast" else: "conv")
+    let base = skipDistinct(orig, isDist)
+    let enumRange = base.typeKind == RangetypeT and
+      skipRangeBase(base).typeKind in {EnumT, HoleyEnumT, AnumT}
+    genStringCall(c, "writeNifParLe", if enumRange: "cast" else: "conv")
     # we simply generate the type as a raw string:
     genTypeCall(c, orig)
     let baseType = typ.childCursor
     if typ.typeKind == DistinctT:
       # the serializers only accept the base type and a distinct type does
-      # not convert to it implicitly, so unwrap `arg` (#2926); use `cast`
-      # when unwrapping to a range so `contracts_fir` does not reject
-      # out-of-range `cast[distinct SubRange](raw)` values:
+      # not convert to it implicitly, so unwrap `arg` (#2926):
       var baseArg = createTokenBuf(8)
-      copyIntoKind baseArg, (if underIsRange: CastX else: ConvX), c.info:
+      copyIntoKind baseArg, (if enumRange: CastX else: ConvX), c.info:
         baseArg.addSubtree baseType
         baseArg.addSubtree arg
       entryPoint(c, baseType, readonlyCursorAt(baseArg, 0))

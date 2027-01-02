@@ -779,6 +779,17 @@ proc skipDistinct*(n: TypeCursor; isDistinct: var bool): TypeCursor =
     if section.kind == TypeY and section.body.typeKind != ObjectT:
       result = section.body
 
+proc skipRangeBase*(t: TypeCursor): TypeCursor =
+  ## `range[lo..hi]` as the ordinal it is carved out of. Its value
+  ## representation *is* the base type's, which is why `isCastableType`
+  ## looks through it too. A base that is a symbol (an enum, a distinct type)
+  ## is resolved like the unranged type is by `skipDistinct`.
+  result = t
+  if result.typeKind == RangetypeT:
+    inc result # past the tag, to the base type
+    var isDistinct = false
+    result = skipDistinct(result, isDistinct)
+
 func isAtomTypeclass(n: TypeCursor): bool {.inline.} =
   var n = n
   while n.typeKind == NotT: # reordering produces only 1 layer
